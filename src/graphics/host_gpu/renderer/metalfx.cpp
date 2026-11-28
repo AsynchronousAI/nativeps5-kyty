@@ -1,7 +1,9 @@
 // nps5: MetalFX in place of Astro Bot's temporal upscale pass (metalfx.h).
 #include "graphics/host_gpu/renderer/metalfx.h"
 
+#include "common/assert.h"
 #include "common/guestAddress.h"
+#include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/astroTileGrid.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
@@ -69,7 +71,47 @@ constexpr uint32_t KK_INFO_V1_SIZE = 96; // offsetof(KkMetalFxInfo, reactive)
 static_assert(offsetof(KkMetalFxInfo, reactive) == KK_INFO_V1_SIZE);
 using KkCmdMetalFx = int (*)(VkCommandBuffer, const KkMetalFxInfo*);
 
-enum class Mode { Off, Temporal, Spatial };
+struct KkMetalFxPrepInfo {
+	uint32_t size;
+	VkImage  motion, depth, color, dst_motion, dst_depth;
+	float    mv_bias[2];
+	float    depth_near;
+	uint32_t depth_mode;
+};
+using KkCmdMetalFxPrep = int (*)(VkCommandBuffer, const KkMetalFxPrepInfo*);
+
+struct KkMetalFxFgInfo {
+	uint32_t size;
+	VkImage  color, prev_color, depth, motion, ui, output;
+	uint32_t in_w, in_h;
+	float    jitter[2];
+	float    mv_scale[2];
+	float    delta_time;
+	float    near_plane;
+	float    far_plane;
+	float    fov_deg;
+	float    aspect;
+	uint32_t reset;
+	uint32_t depth_reversed;
+	uint32_t ui_composited;
+	uint32_t has_matrices;
+	float    world_to_view[16];
+	float    view_to_clip[16];
+};
+using KkCmdMetalFxFg = int (*)(VkCommandBuffer, const KkMetalFxFgInfo*);
+
+std::atomic<Mode>     g_upscale_mode {Mode::Off};
+std::atomic<bool>     g_fg_enabled {false};
+std::atomic<bool>     g_fg_pace {true};
+std::atomic<bool>     g_requested_fast {false};
+std::atomic<uint64_t> g_history_reset_gen {0};
+std::atomic<double>   g_fg_shown_ratio {1.0};
+
+void UpdateRequestedFlag(bool find, bool find_wide, bool ue) {
+	const bool active = g_upscale_mode.load(std::memory_order_relaxed) != Mode::Off ||
+	                    g_fg_enabled.load(std::memory_order_relaxed) || find || find_wide || ue;
+	g_requested_fast.store(active, std::memory_order_release);
+}
 
 enum class Fallback : uint8_t {
 	NoDriver,
@@ -108,10 +150,11 @@ constexpr std::array<PassProfile, 2> KNOWN_PASSES {
     {{0x2936e5eca99d75e7ull, Layout::V1019}, {0x5a34b303576ee324ull, Layout::V1007}}};
 
 struct Pending {
-	bool     valid    = false;
-	bool     after    = false;
-	bool     temporal = false;
-	Layout   layout   = Layout::V1019;
+	bool     valid       = false;
+	bool     after       = false;
+	bool     temporal    = false;
+	bool     upscale_off = false;
+	Layout   layout      = Layout::V1019;
 	ImageId  color, motion, depth, output;
 	uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0, frame = 0;
 	bool     cut = false;
@@ -124,11 +167,46 @@ struct Pending {
 
 std::atomic<uint64_t> g_flips {0};
 
+struct CameraState {
+	std::mutex            mutex;
+	bool                  valid        = false;
+	bool                  has_matrices = false;
+	float                 near_plane   = 0.1f;
+	float                 far_plane    = 1000.0f;
+	float                 fov_deg      = 60.0f;
+	float                 aspect       = 16.0f / 9.0f;
+	std::array<float, 16> world_to_view {};
+	std::array<float, 16> view_to_clip {};
+};
+
+struct SnapshotSlot {
+	std::atomic<uint32_t> refs {0};
+	VulkanImage           motion;
+	VulkanImage           depth;
+	uint32_t              width  = 0;
+	uint32_t              height = 0;
+};
+
+struct SnapshotPool {
+	static constexpr uint32_t          kSlots = 6;
+	std::mutex                         mutex;
+	std::array<SnapshotSlot, kSlots>   slots {};
+	uint32_t                           next = 0;
+	FgSnapshot                         pending;
+	uint64_t                           last_reset_gen = 0;
+	uint64_t                           fg_evals       = 0;
+	uint64_t                           fg_flips       = 0;
+	uint64_t                           fg_busy_drops  = 0;
+	int64_t                            fg_print_ns    = 0;
+};
+
 struct State {
-	Mode                   mode        = Mode::Off;
-	bool                   find        = false;
-	bool                   find_all    = false;
-	bool                   pass_auto   = false;
+	Mode                   mode            = Mode::Off;
+	Mode                   last_cycle_mode = Mode::Off;
+	uint64_t               last_reset_gen  = 0;
+	bool                   find            = false;
+	bool                   find_all        = false;
+	bool                   pass_auto       = false;
 	uint64_t               pass_hash   = 0; // 0: KNOWN_PASSES
 	Layout                 pass_layout = Layout::V1007;
 	bool     depth_attachment = false; // V1007: the depth attachment instead of colour.w
@@ -172,8 +250,12 @@ struct State {
 	uint64_t react_evals   = 0;
 	std::array<DepthPair, 16> depth_pairs {};
 	uint32_t                  depth_next   = 0;
-	bool                      lookup_tried = false;
-	KkCmdMetalFx              command      = nullptr;
+	bool                      lookup_tried    = false;
+	KkCmdMetalFx              command         = nullptr;
+	KkCmdMetalFxPrep          prep_command    = nullptr;
+	KkCmdMetalFxFg            fg_command      = nullptr;
+	CameraState               camera;
+	SnapshotPool              fg_pool;
 	uint32_t                  last_frame   = 0;
 	uint32_t                  in_w = 0, in_h = 0, out_w = 0, out_h = 0;
 	float                     last_jitter[2] {};
@@ -187,13 +269,23 @@ struct State {
 };
 
 State& Get() {
-	static State state = [] {
-		State s;
+	static State s;
+	static const bool initialized = [] {
 		if (const char* value = std::getenv("KYTY_METALFX"); value != nullptr) {
 			s.mode = (std::strcmp(value, "1") == 0 || std::strcmp(value, "temporal") == 0)
 			             ? Mode::Temporal
 			         : std::strcmp(value, "spatial") == 0 ? Mode::Spatial
 			                                              : Mode::Off;
+		}
+		s.last_cycle_mode = s.mode;
+		g_upscale_mode.store(s.mode, std::memory_order_relaxed);
+		if (const char* value = std::getenv("KYTY_METALFX_FG"); value != nullptr) {
+			const bool on = std::strcmp(value, "1") == 0 || std::strcmp(value, "on") == 0 ||
+			                std::strcmp(value, "true") == 0 || std::strcmp(value, "2x") == 0;
+			g_fg_enabled.store(on, std::memory_order_relaxed);
+		}
+		if (const char* value = std::getenv("KYTY_METALFX_FG_PACE"); value != nullptr) {
+			g_fg_pace.store(std::strcmp(value, "0") != 0, std::memory_order_relaxed);
 		}
 		if (const char* value = std::getenv("KYTY_METALFX_FIND"); value != nullptr) {
 			s.find     = std::strcmp(value, "1") == 0 || std::strcmp(value, "2") == 0;
@@ -295,9 +387,11 @@ State& Get() {
 		if (const char* value = std::getenv("KYTY_METALFX_AUTO_EXPOSURE"); value != nullptr) {
 			s.auto_exposure = std::strcmp(value, "0") != 0;
 		}
-		return s;
+		UpdateRequestedFlag(s.find, FindWide(), UeEnabled());
+		return true;
 	}();
-	return state;
+	(void)initialized;
+	return s;
 }
 
 int64_t NowNs() {
@@ -323,9 +417,10 @@ void Summary(State& s) {
 	}
 	std::printf("MetalFX 10s: %s evaluations %llu of %llu pass draws, resets %llu (%ux%u -> %ux%u, "
 	            "jitter %.3f %.3f px) | game picture kept:%s\n",
-	            s.cycle_every != 0        ? "cycle"
-	            : s.mode == Mode::Spatial ? "spatial"
-	                                      : "temporal",
+	            s.cycle_every != 0                         ? "cycle"
+	            : GetUpscaleMode() == Mode::Spatial        ? "spatial"
+	            : GetUpscaleMode() == Mode::Temporal       ? "temporal"
+	                                                       : "off",
 	            static_cast<unsigned long long>(s.evaluations),
 	            static_cast<unsigned long long>(s.pass_draws),
 	            static_cast<unsigned long long>(s.resets), s.in_w, s.in_h, s.out_w, s.out_h,
@@ -345,7 +440,7 @@ bool Fail(State& s, Fallback reason) {
 }
 
 // The command is an exported symbol of the loaded KosmicKrisp driver, not a Vulkan entry point.
-KkCmdMetalFx Lookup() {
+void* LookupDriverSymbol(const char* sym) {
 #if defined(__APPLE__)
 	const uint32_t count = _dyld_image_count();
 	for (uint32_t i = 0; i < count; i++) {
@@ -354,17 +449,229 @@ KkCmdMetalFx Lookup() {
 			continue;
 		}
 		if (void* handle = dlopen(name, RTLD_NOLOAD | RTLD_LAZY); handle != nullptr) {
-			auto* symbol = dlsym(handle, "nps5_kk_cmd_metalfx");
-			std::printf("MetalFX: driver %s %s nps5_kk_cmd_metalfx\n", name,
-			            symbol != nullptr ? "has" : "has NO");
+			auto* symbol = dlsym(handle, sym);
+			std::printf("MetalFX: driver %s %s %s\n", name,
+			            symbol != nullptr ? "has" : "has NO", sym);
 			std::fflush(stdout);
-			return reinterpret_cast<KkCmdMetalFx>(symbol);
+			return symbol;
 		}
 	}
 	std::printf("MetalFX: no KosmicKrisp driver loaded; the game's own upscale pass stays\n");
 	std::fflush(stdout);
+#else
+	(void)sym;
 #endif
 	return nullptr;
+}
+
+void EnsureDriverCommands(State& s) {
+	if (s.lookup_tried) {
+		return;
+	}
+	s.lookup_tried = true;
+	s.command      = reinterpret_cast<KkCmdMetalFx>(LookupDriverSymbol("nps5_kk_cmd_metalfx"));
+	s.prep_command =
+	    reinterpret_cast<KkCmdMetalFxPrep>(LookupDriverSymbol("nps5_kk_cmd_metalfx_prep"));
+	s.fg_command = reinterpret_cast<KkCmdMetalFxFg>(LookupDriverSymbol("nps5_kk_cmd_metalfx_fg"));
+}
+
+void TransitVulkanImage(vk::CommandBuffer cmd, VulkanImage& img, vk::ImageLayout layout,
+                        vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
+	constexpr auto writes = vk::AccessFlagBits2::eTransferWrite |
+	                        vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eMemoryWrite |
+	                        vk::AccessFlagBits2::eColorAttachmentWrite;
+	if (img.state.layout == layout && img.state.access_mask == access &&
+	    !static_cast<bool>(img.state.access_mask & writes)) {
+		return;
+	}
+	vk::ImageMemoryBarrier2 barrier {};
+	barrier.srcStageMask                    = img.state.pl_stage;
+	barrier.srcAccessMask                   = img.state.access_mask;
+	barrier.dstStageMask                    = stage;
+	barrier.dstAccessMask                   = access;
+	barrier.oldLayout                       = img.state.layout;
+	barrier.newLayout                       = layout;
+	barrier.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+	barrier.image                           = img.image;
+	barrier.subresourceRange.aspectMask     = vk::ImageAspectFlagBits::eColor;
+	barrier.subresourceRange.baseMipLevel   = 0;
+	barrier.subresourceRange.levelCount     = VK_REMAINING_MIP_LEVELS;
+	barrier.subresourceRange.baseArrayLayer = 0;
+	barrier.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
+	vk::DependencyInfo dependency {};
+	dependency.imageMemoryBarrierCount = 1;
+	dependency.pImageMemoryBarriers    = &barrier;
+	cmd.pipelineBarrier2(dependency);
+	img.state = {stage, access, layout};
+}
+
+bool EnsureSnapshotSlotImages(GraphicContext& graphics, SnapshotSlot& slot, uint32_t w, uint32_t h) {
+	if (slot.width == w && slot.height == h && slot.motion.image != nullptr &&
+	    slot.depth.image != nullptr) {
+		return true;
+	}
+	if (slot.motion.image != nullptr) {
+		graphics.DeleteImage(slot.motion);
+	}
+	if (slot.depth.image != nullptr) {
+		graphics.DeleteImage(slot.depth);
+	}
+	slot.width  = 0;
+	slot.height = 0;
+	const auto make_tex = [&](vk::Format fmt, VulkanImage& out) {
+		vk::ImageCreateInfo create {};
+		create.sType         = vk::StructureType::eImageCreateInfo;
+		create.imageType     = vk::ImageType::e2D;
+		create.extent        = {w, h, 1};
+		create.mipLevels     = 1;
+		create.arrayLayers   = 1;
+		create.format        = fmt;
+		create.tiling        = vk::ImageTiling::eOptimal;
+		create.initialLayout = vk::ImageLayout::eUndefined;
+		create.usage         = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
+		                       vk::ImageUsageFlagBits::eTransferDst |
+		                       vk::ImageUsageFlagBits::eTransferSrc;
+		create.sharingMode = vk::SharingMode::eExclusive;
+		create.samples     = vk::SampleCountFlagBits::e1;
+		return graphics.CreateImage(create, out);
+	};
+	if (!make_tex(vk::Format::eR16G16Sfloat, slot.motion) ||
+	    !make_tex(vk::Format::eR32Sfloat, slot.depth)) {
+		if (slot.motion.image != nullptr) {
+			graphics.DeleteImage(slot.motion);
+		}
+		if (slot.depth.image != nullptr) {
+			graphics.DeleteImage(slot.depth);
+		}
+		return false;
+	}
+	slot.width  = w;
+	slot.height = h;
+	return true;
+}
+
+bool SameSize(const Image& image, uint32_t w, uint32_t h) {
+	return image.info.extent.width == w && image.info.extent.height == h &&
+	       image.backing.image != nullptr && image.info.samples == 1;
+}
+
+void CaptureFgSnapshot(State& s, TextureCache& cache, CommandBuffer& buffer, const Pending& p) {
+	if (!FrameGenEnabled()) {
+		return;
+	}
+	EnsureDriverCommands(s);
+	if (s.prep_command == nullptr) {
+		return;
+	}
+	const auto alive = [&cache](ImageId id) { return id && cache.TryGetImage(id) != nullptr; };
+	if (!alive(p.motion) || (!p.depth && !alive(p.color)) || (p.depth && !alive(p.depth))) {
+		return;
+	}
+	auto&  mv    = cache.GetImage(p.motion);
+	Image* depth = p.depth ? &cache.GetImage(p.depth) : nullptr;
+	Image* color = p.color ? &cache.GetImage(p.color) : nullptr;
+	if (!SameSize(mv, p.in_w, p.in_h) ||
+	    (depth != nullptr ? !SameSize(*depth, p.in_w, p.in_h)
+	                      : (color == nullptr || !SameSize(*color, p.in_w, p.in_h)))) {
+		return;
+	}
+
+	auto&    pool = s.fg_pool;
+	uint32_t picked = ~0u;
+	{
+		std::lock_guard lock(pool.mutex);
+		for (uint32_t i = 0; i < SnapshotPool::kSlots; i++) {
+			const uint32_t idx = (pool.next + i) % SnapshotPool::kSlots;
+			if (pool.slots[idx].refs.load(std::memory_order_acquire) == 0) {
+				picked    = idx;
+				pool.next = (idx + 1) % SnapshotPool::kSlots;
+				pool.slots[idx].refs.store(1, std::memory_order_release);
+				break;
+			}
+		}
+		if (picked == ~0u) {
+			pool.fg_busy_drops++;
+			return;
+		}
+		if (!EnsureSnapshotSlotImages(buffer.GetContext().GetGraphics(), pool.slots[picked], p.in_w,
+		                              p.in_h)) {
+			pool.slots[picked].refs.store(0, std::memory_order_release);
+			return;
+		}
+	}
+
+	auto& slot = pool.slots[picked];
+	buffer.EndRendering();
+	const auto cmd = buffer.Handle();
+	mv.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead, {},
+	           cmd);
+	if (depth != nullptr) {
+		depth->Transit(vk::ImageLayout::eShaderReadOnlyOptimal,
+		               vk::AccessFlagBits2::eShaderSampledRead, {}, cmd);
+	} else {
+		color->Transit(vk::ImageLayout::eShaderReadOnlyOptimal,
+		               vk::AccessFlagBits2::eShaderSampledRead, {}, cmd);
+	}
+	TransitVulkanImage(cmd, slot.motion, vk::ImageLayout::eGeneral,
+	                   vk::PipelineStageFlagBits2::eComputeShader,
+	                   vk::AccessFlagBits2::eShaderStorageWrite);
+	TransitVulkanImage(cmd, slot.depth, vk::ImageLayout::eGeneral,
+	                   vk::PipelineStageFlagBits2::eComputeShader,
+	                   vk::AccessFlagBits2::eShaderStorageWrite);
+
+	KkMetalFxPrepInfo prep {};
+	prep.size       = sizeof(prep);
+	prep.motion     = static_cast<VkImage>(mv.backing.image);
+	prep.depth      = depth != nullptr ? static_cast<VkImage>(depth->backing.image) : VK_NULL_HANDLE;
+	prep.color      = color != nullptr ? static_cast<VkImage>(color->backing.image) : VK_NULL_HANDLE;
+	prep.dst_motion = static_cast<VkImage>(slot.motion.image);
+	prep.dst_depth  = static_cast<VkImage>(slot.depth.image);
+	prep.mv_bias[0] = s.mv_jitter * (p.jitter_uv[0] - p.jitter_uv[2]);
+	prep.mv_bias[1] = s.mv_jitter * (p.jitter_uv[1] - p.jitter_uv[3]);
+	prep.depth_near = s.depth_near;
+	prep.depth_mode = depth == nullptr ? 1u : 0u;
+	const int ok    = s.prep_command(static_cast<VkCommandBuffer>(cmd), &prep);
+	buffer.ForgetBoundState();
+	if (ok != 1) {
+		slot.refs.fetch_sub(1, std::memory_order_acq_rel);
+		return;
+	}
+
+	FgSnapshot snap;
+	snap.slot           = picked;
+	snap.in_w           = p.in_w;
+	snap.in_h           = p.in_h;
+	snap.mv_scale[0]    = -s.mv_sign * static_cast<float>(p.in_w) * p.mv_mul[0];
+	snap.mv_scale[1]    = -s.mv_sign * static_cast<float>(p.in_h) * p.mv_mul[1];
+	snap.jitter[0]      = s.jitter_sign * p.jitter_uv[0] * static_cast<float>(p.in_w);
+	snap.jitter[1]      = s.jitter_sign * p.jitter_uv[1] * static_cast<float>(p.in_h);
+	snap.depth_reversed = depth == nullptr ? true : s.depth_reversed;
+	const auto rgen     = g_history_reset_gen.load(std::memory_order_acquire);
+	snap.cut            = p.cut || p.force_reset || pool.last_reset_gen != rgen;
+	pool.last_reset_gen = rgen;
+	snap.motion         = &slot.motion;
+	snap.depth          = &slot.depth;
+	{
+		std::lock_guard lock(s.camera.mutex);
+		if (s.camera.valid) {
+			snap.near_plane    = s.camera.near_plane;
+			snap.far_plane     = s.camera.far_plane;
+			snap.fov_deg       = s.camera.fov_deg;
+			snap.aspect        = s.camera.aspect;
+			snap.has_matrices  = s.camera.has_matrices;
+			snap.world_to_view = s.camera.world_to_view;
+			snap.view_to_clip  = s.camera.view_to_clip;
+		}
+	}
+
+	FgSnapshot old_pending;
+	{
+		std::lock_guard lock(pool.mutex);
+		old_pending  = pool.pending;
+		pool.pending = snap;
+	}
+	ReleaseFgSnapshot(old_pending);
 }
 
 bool LogOnce(State& s, uint64_t hash) {
@@ -383,9 +690,219 @@ bool LogOnce(State& s, uint64_t hash) {
 } // namespace
 
 bool Requested() {
-	static const bool requested =
-	    Get().mode != Mode::Off || Get().find || FindWide() || UeEnabled();
-	return requested;
+	(void)Get();
+	return g_requested_fast.load(std::memory_order_relaxed);
+}
+
+Mode GetUpscaleMode() {
+	(void)Get();
+	return g_upscale_mode.load(std::memory_order_acquire);
+}
+
+void SetUpscaleMode(Mode mode) {
+	auto& s = Get();
+	g_upscale_mode.store(mode, std::memory_order_release);
+	g_history_reset_gen.fetch_add(1, std::memory_order_acq_rel);
+	UpdateRequestedFlag(s.find, FindWide(), UeEnabled());
+	const char* label = mode == Mode::Temporal ? "temporal"
+	                    : mode == Mode::Spatial ? "spatial"
+	                                            : "off";
+	std::printf("MetalFX: upscaling mode -> %s\n", label);
+	std::fflush(stdout);
+}
+
+bool FrameGenEnabled() {
+	(void)Get();
+	return g_fg_enabled.load(std::memory_order_acquire);
+}
+
+void SetFrameGenEnabled(bool enabled) {
+	auto& s = Get();
+	g_fg_enabled.store(enabled, std::memory_order_release);
+	g_history_reset_gen.fetch_add(1, std::memory_order_acq_rel);
+	if (!enabled) {
+		g_fg_shown_ratio.store(1.0, std::memory_order_relaxed);
+	}
+	UpdateRequestedFlag(s.find, FindWide(), UeEnabled());
+	std::printf("MetalFX: frame generation -> %s\n", enabled ? "on (2x)" : "off");
+	std::fflush(stdout);
+}
+
+bool FrameGenPacingEnabled() {
+	(void)Get();
+	return g_fg_pace.load(std::memory_order_acquire);
+}
+
+void ResetHistory() {
+	g_history_reset_gen.fetch_add(1, std::memory_order_acq_rel);
+	std::printf("MetalFX: history reset requested\n");
+	std::fflush(stdout);
+}
+
+double FrameGenShownRatio() {
+	return FrameGenEnabled() ? g_fg_shown_ratio.load(std::memory_order_relaxed) : 1.0;
+}
+
+void RecordFrameGenShown(bool interpolated) {
+	auto&        s    = Get();
+	auto&        pool = s.fg_pool;
+	const double target = interpolated ? 2.0 : 1.0;
+	const double old    = g_fg_shown_ratio.load(std::memory_order_relaxed);
+	g_fg_shown_ratio.store(old + (target - old) * 0.15, std::memory_order_relaxed);
+	pool.fg_flips++;
+	if (interpolated) {
+		pool.fg_evals++;
+	}
+	const auto now = NowNs();
+	if (pool.fg_print_ns == 0) {
+		pool.fg_print_ns = now;
+		return;
+	}
+	if (now - pool.fg_print_ns >= 10'000'000'000LL) {
+		pool.fg_print_ns = now;
+		std::printf("MetalFX FG 10s: interpolated %llu of %llu flips (busy drops %llu)\n",
+		            static_cast<unsigned long long>(pool.fg_evals),
+		            static_cast<unsigned long long>(pool.fg_flips),
+		            static_cast<unsigned long long>(pool.fg_busy_drops));
+		std::fflush(stdout);
+		pool.fg_evals      = 0;
+		pool.fg_flips      = 0;
+		pool.fg_busy_drops = 0;
+	}
+}
+
+void NoteCamera(const PreparedBindings& stage) {
+	if (!FrameGenEnabled()) {
+		return;
+	}
+	static const bool use_matrices = [] {
+		const char* v = std::getenv("KYTY_METALFX_FG_MATRICES");
+		return v != nullptr && std::strcmp(v, "1") == 0;
+	}();
+	for (const auto& source: stage.buffer_sources) {
+		if (source.address == 0 || source.size != 576) {
+			continue;
+		}
+		const auto* m    = Guest::Ptr<const float>(source.address + 128);
+		const auto  zero = [](float v) { return std::fabs(v) < 1e-6f; };
+		if (!(m[0] > 0.2f && m[5] > 0.2f) || m[5] / m[0] < 1.6f || m[5] / m[0] > 1.9f ||
+		    !zero(m[1]) || !zero(m[4]) || !zero(m[15]) ||
+		    std::fabs(std::fabs(m[11]) - 1.0f) > 1e-5f) {
+			continue;
+		}
+		auto&           cam = Get().camera;
+		std::lock_guard lock(cam.mutex);
+		const float     a = m[10], b = m[14];
+		cam.near_plane   = a != 0.0f ? std::clamp(std::fabs(b / a), 0.01f, 10.0f) : 0.1f;
+		cam.far_plane    = std::fabs(a + 1.0f) > 1e-5f
+		                       ? std::clamp(std::fabs(b / (a + 1.0f)), cam.near_plane + 1.0f, 100000.0f)
+		                       : 1000.0f;
+		cam.fov_deg      = 2.0f * std::atan(1.0f / m[5]) * (180.0f / 3.14159265f);
+		cam.aspect       = m[5] / m[0];
+		cam.has_matrices = use_matrices;
+		if (use_matrices) {
+			std::memcpy(cam.view_to_clip.data(), m, sizeof(cam.view_to_clip));
+			cam.view_to_clip[8] = 0.0f;
+			cam.view_to_clip[9] = 0.0f;
+			std::memcpy(cam.world_to_view.data(), m + 16, sizeof(cam.world_to_view));
+		}
+		cam.valid = true;
+		return;
+	}
+}
+
+FgSnapshot TakeFlipSnapshot() {
+	auto&           pool = Get().fg_pool;
+	std::lock_guard lock(pool.mutex);
+	FgSnapshot      out = pool.pending;
+	pool.pending        = FgSnapshot {};
+	return out;
+}
+
+void ReleaseFgSnapshot(FgSnapshot& snap) {
+	if (snap.slot < SnapshotPool::kSlots) {
+		auto& pool = Get().fg_pool;
+		pool.slots[snap.slot].refs.fetch_sub(1, std::memory_order_acq_rel);
+	}
+	snap = FgSnapshot {};
+}
+
+bool EncodeFrameInterpolation(CommandBuffer& buffer, VulkanImage& prev_color,
+                              VulkanImage& cur_color, VulkanImage& dst_color,
+                              const FgSnapshot& snap, float delta_s, bool force_reset) {
+	auto& s = Get();
+	if (!FrameGenEnabled() || !snap.Valid()) {
+		return false;
+	}
+	EnsureDriverCommands(s);
+	if (s.fg_command == nullptr) {
+		return false;
+	}
+	buffer.EndRendering();
+	const auto cmd = buffer.Handle();
+	TransitVulkanImage(cmd, prev_color, vk::ImageLayout::eShaderReadOnlyOptimal,
+	                   vk::PipelineStageFlagBits2::eAllCommands,
+	                   vk::AccessFlagBits2::eShaderSampledRead);
+	TransitVulkanImage(cmd, cur_color, vk::ImageLayout::eShaderReadOnlyOptimal,
+	                   vk::PipelineStageFlagBits2::eAllCommands,
+	                   vk::AccessFlagBits2::eShaderSampledRead);
+	TransitVulkanImage(cmd, *snap.motion, vk::ImageLayout::eShaderReadOnlyOptimal,
+	                   vk::PipelineStageFlagBits2::eAllCommands,
+	                   vk::AccessFlagBits2::eShaderSampledRead);
+	TransitVulkanImage(cmd, *snap.depth, vk::ImageLayout::eShaderReadOnlyOptimal,
+	                   vk::PipelineStageFlagBits2::eAllCommands,
+	                   vk::AccessFlagBits2::eShaderSampledRead);
+	TransitVulkanImage(cmd, dst_color, vk::ImageLayout::eColorAttachmentOptimal,
+	                   vk::PipelineStageFlagBits2::eAllCommands,
+	                   vk::AccessFlagBits2::eColorAttachmentWrite);
+
+	KkMetalFxFgInfo info {};
+	info.size           = sizeof(info);
+	info.color          = static_cast<VkImage>(cur_color.image);
+	info.prev_color     = static_cast<VkImage>(prev_color.image);
+	info.depth          = static_cast<VkImage>(snap.depth->image);
+	info.motion         = static_cast<VkImage>(snap.motion->image);
+	info.ui             = VK_NULL_HANDLE;
+	info.output         = static_cast<VkImage>(dst_color.image);
+	info.in_w           = snap.in_w;
+	info.in_h           = snap.in_h;
+	info.jitter[0]      = snap.jitter[0];
+	info.jitter[1]      = snap.jitter[1];
+	info.mv_scale[0]    = snap.mv_scale[0];
+	info.mv_scale[1]    = snap.mv_scale[1];
+	info.delta_time     = delta_s;
+	info.near_plane     = snap.near_plane;
+	info.far_plane      = snap.far_plane;
+	info.fov_deg        = snap.fov_deg;
+	info.aspect         = snap.aspect;
+	info.reset          = (snap.cut || force_reset) ? 1u : 0u;
+	info.depth_reversed = snap.depth_reversed ? 1u : 0u;
+	info.ui_composited  = 0u;
+	info.has_matrices   = snap.has_matrices ? 1u : 0u;
+	if (snap.has_matrices) {
+		std::memcpy(info.world_to_view, snap.world_to_view.data(), sizeof(info.world_to_view));
+		std::memcpy(info.view_to_clip, snap.view_to_clip.data(), sizeof(info.view_to_clip));
+	}
+	const int ok = s.fg_command(static_cast<VkCommandBuffer>(cmd), &info);
+	buffer.ForgetBoundState();
+	return ok == 1;
+}
+
+void ShutdownSnapshots(GraphicContext& graphics) {
+	auto&           pool = Get().fg_pool;
+	std::lock_guard lock(pool.mutex);
+	pool.pending = FgSnapshot {};
+	for (auto& slot: pool.slots) {
+		if (slot.motion.image != nullptr) {
+			graphics.DeleteImage(slot.motion);
+		}
+		if (slot.depth.image != nullptr) {
+			graphics.DeleteImage(slot.depth);
+		}
+		slot.width  = 0;
+		slot.height = 0;
+		slot.refs.store(0, std::memory_order_relaxed);
+	}
 }
 
 bool JitterRequested() {
@@ -487,7 +1004,7 @@ void NoteFlip() {
 
 bool ComputeReplace(uint64_t shader_hash) {
 	const auto& s = Get();
-	return s.compute_replace && s.mode != Mode::Off && s.compute_hash != 0 &&
+	return s.compute_replace && GetUpscaleMode() != Mode::Off && s.compute_hash != 0 &&
 	       s.compute_hash == shader_hash;
 }
 
@@ -1175,11 +1692,6 @@ void RenderExecutor::NoteMetalFxTargets(std::span<const RenderColorInfo> colors,
 namespace MetalFx {
 namespace {
 
-bool SameSize(const Image& image, uint32_t w, uint32_t h) {
-	return image.info.extent.width == w && image.info.extent.height == h &&
-	       image.backing.image != nullptr && image.info.samples == 1;
-}
-
 // Records the upscale of a decoded pass (outside rendering). False: nothing was recorded.
 bool Execute(State& s, TextureCache& cache, CommandBuffer& buffer, const Pending& p) {
 	const auto alive = [&cache](ImageId id) { return id && cache.TryGetImage(id) != nullptr; };
@@ -1255,12 +1767,13 @@ bool Execute(State& s, TextureCache& cache, CommandBuffer& buffer, const Pending
 	info.mv_scale[1] = -s.mv_sign * static_cast<float>(p.in_h) * p.mv_mul[1];
 	info.mv_bias[0]  = s.mv_jitter * (p.jitter_uv[0] - p.jitter_uv[2]);
 	info.mv_bias[1]  = s.mv_jitter * (p.jitter_uv[1] - p.jitter_uv[3]);
-	// A camera cut, a gap in the pass's frame counter or a new size (the game's dynamic resolution
-	// selects another scaler in the driver, with an old history): the history starts again.
-	info.reset = (p.cut || p.force_reset || (s.last_frame != 0 && p.frame != s.last_frame + 1) ||
-	              p.in_w != s.in_w || p.in_h != s.in_h || p.out_w != s.out_w || p.out_h != s.out_h)
-	                 ? 1
-	                 : 0;
+	const auto rgen = g_history_reset_gen.load(std::memory_order_acquire);
+	const bool reset_now = p.cut || p.force_reset || s.last_reset_gen != rgen ||
+	                       (s.last_frame != 0 && p.frame != s.last_frame + 1) ||
+	                       p.in_w != s.in_w || p.in_h != s.in_h || p.out_w != s.out_w ||
+	                       p.out_h != s.out_h;
+	s.last_reset_gen = rgen;
+	info.reset       = reset_now ? 1 : 0;
 	info.depth_reversed = s.depth_reversed ? 1 : 0;
 	info.auto_exposure  = s.auto_exposure ? 1 : 0;
 	info.depth_mode     = p.temporal && depth == nullptr ? 1 : 0;
@@ -1304,8 +1817,10 @@ bool Execute(State& s, TextureCache& cache, CommandBuffer& buffer, const Pending
 // The configuration of this frame: g the game's picture, s spatial, t temporal, a-d temporal with
 // the viewport jitter (KYTY_METALFX_CYCLE); changed: a new cycle window starts with this pass.
 char CycleConfig(State& s, bool& changed) {
-	char config = s.mode == Mode::Spatial ? 's' : s.jitter ? 'a' : 't';
-	changed     = false;
+	const Mode live = g_upscale_mode.load(std::memory_order_acquire);
+	char config = live == Mode::Off ? 'g' : live == Mode::Spatial ? 's' : s.jitter ? 'a' : 't';
+	changed     = live != s.last_cycle_mode;
+	s.last_cycle_mode = live;
 	if (s.cycle_every != 0) {
 		const auto flips = g_flips.load(std::memory_order_relaxed);
 		const int  index =
@@ -1479,7 +1994,9 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 			}
 		}
 	}
-	if (!u.adapter || s.mode != Mode::Temporal) {
+	const Mode live_mode = GetUpscaleMode();
+	const bool fg_on     = FrameGenEnabled();
+	if (!u.adapter || (live_mode != Mode::Temporal && !fg_on)) {
 		return 0;
 	}
 	bool       changed = false;
@@ -1545,11 +2062,8 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	    f.out_h > 3 * f.in_h) {
 		return fail(Fallback::NoUpscale);
 	}
-	if (!s.lookup_tried) {
-		s.lookup_tried = true;
-		s.command      = Lookup();
-	}
-	if (s.command == nullptr) {
+	EnsureDriverCommands(s);
+	if (live_mode == Mode::Temporal && s.command == nullptr) {
 		return fail(Fallback::NoDriver);
 	}
 	Pending p;
@@ -1597,20 +2111,29 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	p.mv_mul[1]    = f.mv_scale[1];
 	// mfxlexec: cycle letters a/b/c flip the jitter sign, the motion sign, both
 	// (KYTY_METALFX_CYCLE=80,tabc).
-	const float saved_jitter_sign = s.jitter_sign, saved_mv_sign = s.mv_sign;
-	if (config == 'a' || config == 'c') {
-		s.jitter_sign = -s.jitter_sign;
+	bool executed = true;
+	if (live_mode == Mode::Temporal) {
+		const float saved_jitter_sign = s.jitter_sign, saved_mv_sign = s.mv_sign;
+		if (config == 'a' || config == 'c') {
+			s.jitter_sign = -s.jitter_sign;
+		}
+		if (config == 'b' || config == 'c') {
+			s.mv_sign = -s.mv_sign;
+		}
+		executed      = Execute(s, cache, buffer, p);
+		s.jitter_sign = saved_jitter_sign;
+		s.mv_sign     = saved_mv_sign;
+		if (!executed) {
+			u.healthy    = 0;
+			u.cool_until = flips + 300;
+			u.kept++;
+			return 0;
+		}
 	}
-	if (config == 'b' || config == 'c') {
-		s.mv_sign = -s.mv_sign;
+	if (fg_on) {
+		CaptureFgSnapshot(s, cache, buffer, p);
 	}
-	const bool executed = Execute(s, cache, buffer, p);
-	s.jitter_sign       = saved_jitter_sign;
-	s.mv_sign           = saved_mv_sign;
-	if (!executed) {
-		u.healthy    = 0;
-		u.cool_until = flips + 300;
-		u.kept++;
+	if (live_mode != Mode::Temporal) {
 		return 0;
 	}
 	u.replaced = p.output; // the caller commits the GPU write (UeOutput)
@@ -1629,7 +2152,9 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 	using namespace MetalFx;
 	auto& s         = Get();
 	s.pending.valid = false;
-	if (s.mode == Mode::Off || pixel.runtime == nullptr || !*pixel.runtime) {
+	const Mode live_mode = GetUpscaleMode();
+	const bool fg_on     = FrameGenEnabled();
+	if ((live_mode == Mode::Off && !fg_on) || pixel.runtime == nullptr || !*pixel.runtime) {
 		return false;
 	}
 	const auto hash   = pixel.runtime->program->shader_hash;
@@ -1655,6 +2180,10 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 	}
 	s.pass_draws++;
 	if (layout == Layout::Blit) {
+		if (live_mode == Mode::Off) {
+			s.pass_draws--;
+			return false;
+		}
 		// mfxlayer: UE's secondary upscale draw (one bound image scaled to a larger single target).
 		auto&        blit_cache = m_context.GetTextureCache();
 		const Image* target     = output ? blit_cache.TryGetImage(output) : nullptr;
@@ -1735,10 +2264,7 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 		if (!p.color || p.in_w > s.max_in_w) {
 			return Fail(s, Fallback::NoUpscale);
 		}
-		if (!s.lookup_tried) {
-			s.lookup_tried = true;
-			s.command      = Lookup();
-		}
+		EnsureDriverCommands(s);
 		if (s.command == nullptr) {
 			return Fail(s, Fallback::NoDriver);
 		}
@@ -1773,7 +2299,9 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 		s.jitter_px[0] = 0.0f;
 		s.jitter_px[1] = 0.0f;
 		Summary(s);
-		return false;
+		if (!fg_on) {
+			return false;
+		}
 	}
 	// The profile's shape: V1007 two colour targets (picture, history) and three images.
 	if (!output || pixel.images.size() < (v1007 ? 3u : 2u) || (v1007 && color_count != 2) ||
@@ -1781,23 +2309,21 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 	    pixel.buffer_sources[0].size < (v1007 ? 40u : 56u)) {
 		return Fail(s, Fallback::Bindings);
 	}
-	if (!s.lookup_tried) {
-		s.lookup_tried = true;
-		s.command      = Lookup();
-	}
-	if (s.command == nullptr) {
+	EnsureDriverCommands(s);
+	if ((config != 'g' && s.command == nullptr) || (fg_on && s.prep_command == nullptr)) {
 		return Fail(s, Fallback::NoDriver);
 	}
 	// nps5: guest bytes are at guest + bias (dlss.cpp reads the guest address itself: Windows
 	// identity map).
 	const auto* cb = Guest::Ptr<const uint32_t>(pixel.buffer_sources[0].address);
 	Pending     p;
-	p.temporal    = config != 's';
+	p.upscale_off = (config == 'g');
+	p.temporal    = (config != 's' && config != 'g') || (p.upscale_off && fg_on);
 	p.layout      = layout;
 	p.output      = output;
 	p.motion      = pixel.images[0].image_id;
 	p.color       = pixel.images[1].image_id;
-	p.after       = v1007;
+	p.after       = v1007 || p.upscale_off;
 	bool mv_valid = false;
 	if (v1007) {
 		p.out_w = cb[0];
@@ -1851,11 +2377,11 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 	if (p.in_w >= p.out_w || p.in_h >= p.out_h || p.in_w > s.max_in_w) {
 		return Fail(s, Fallback::NoUpscale);
 	}
-	if (p.temporal && !mv_valid) {
-		return Fail(s, Fallback::NoMotionVectors);
+	if ((p.temporal || fg_on) && !mv_valid) {
+		return p.upscale_off ? false : Fail(s, Fallback::NoMotionVectors);
 	}
 	auto& cache = m_context.GetTextureCache();
-	if (p.temporal && (!v1007 || s.depth_attachment)) {
+	if ((p.temporal || fg_on) && (!v1007 || s.depth_attachment)) {
 		for (const auto& pair: s.depth_pairs) {
 			if (pair.color == p.motion) {
 				p.depth = pair.depth;
@@ -1872,14 +2398,17 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 				}
 			}
 		}
-		if (!p.depth) {
-			return Fail(s, Fallback::NoDepth);
+		if (!p.depth && p.temporal) {
+			return p.upscale_off ? false : Fail(s, Fallback::NoDepth);
 		}
 	}
 	if (p.after) {
 		s.pending       = p;
 		s.pending.valid = true;
 		return false;
+	}
+	if (fg_on) {
+		CaptureFgSnapshot(s, cache, buffer, p);
 	}
 	if (!Execute(s, cache, buffer, p)) {
 		return false;
@@ -1898,6 +2427,12 @@ bool RenderExecutor::FinishMetalFx(CommandBuffer& buffer) {
 	}
 	s.pending.valid = false;
 	auto& cache     = m_context.GetTextureCache();
+	if (FrameGenEnabled()) {
+		CaptureFgSnapshot(s, cache, buffer, s.pending);
+	}
+	if (s.pending.upscale_off) {
+		return false;
+	}
 	if (!Execute(s, cache, buffer, s.pending)) {
 		return false;
 	}
@@ -1913,7 +2448,7 @@ bool RenderExecutor::FinishMetalFx(CommandBuffer& buffer) {
 bool RenderExecutor::TryMetalFxCompute(CommandBuffer& buffer, const PreparedBindings& bindings) {
 	using namespace MetalFx;
 	auto& s = Get();
-	if (s.mode == Mode::Off || s.compute_hash == 0 || bindings.runtime == nullptr ||
+	if (GetUpscaleMode() == Mode::Off || s.compute_hash == 0 || bindings.runtime == nullptr ||
 	    !*bindings.runtime || bindings.runtime->program->shader_hash != s.compute_hash) {
 		return false;
 	}
@@ -1955,10 +2490,7 @@ bool RenderExecutor::TryMetalFxCompute(CommandBuffer& buffer, const PreparedBind
 	if (!upscale) {
 		return Fail(s, Fallback::NoUpscale);
 	}
-	if (!s.lookup_tried) {
-		s.lookup_tried = true;
-		s.command      = Lookup();
-	}
+	EnsureDriverCommands(s);
 	if (s.command == nullptr) {
 		return Fail(s, Fallback::NoDriver);
 	}

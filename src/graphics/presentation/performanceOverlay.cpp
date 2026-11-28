@@ -5,6 +5,7 @@
 #include "common/hostStats.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
+#include "graphics/host_gpu/renderer/metalfx.h"
 #include "graphics/host_gpu/renderer/sceneSkip.h"
 #include "graphics/presentation/videoOut.h"
 #include "imgui.h"
@@ -887,9 +888,10 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 		ImGui::SetNextWindowBgAlpha(0.55f);
 	}
 	const bool open = ImGui::Begin("##kyty_performance_overlay", nullptr, FLAGS);
-	// ASTROHYBRID_DLSSG (frameGen.h): with frame generation the screen shows more frames than the
-	// game renders; both are shown.
-	const double generated = Graphics::FrameGen::ShownPerGameFrame();
+	// ASTROHYBRID_DLSSG (frameGen.h) / KYTY_METALFX_FG (metalfx.h): with frame generation the
+	// screen shows more frames than the game renders; both are shown.
+	const double generated =
+	    std::max(Graphics::FrameGen::ShownPerGameFrame(), Graphics::MetalFx::FrameGenShownRatio());
 	const bool   frame_gen = generated > 1.05;
 	if (open && fps_only) {
 		if (shown.fps > 0.0 && frame_gen) {

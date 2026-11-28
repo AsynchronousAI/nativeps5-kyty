@@ -25,6 +25,7 @@
 #include "graphics/presentation/window/eventDrain.h"
 #include "graphics/presentation/window/gamepadSensorDispatch.h"
 #include "graphics/presentation/window/hostInput.h"
+#include "graphics/presentation/window/macosMenu.h"
 #include "graphics/presentation/window/padFocus.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "kytyGitVersion.h"
@@ -533,6 +534,7 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
 			break;
 		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
 			LOGF("Window %" PRIu32 " closed\n", window_event.windowID);
+			loop.need_exit = true;
 			break;
 		case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
 		case SDL_EVENT_WINDOW_HDR_STATE_CHANGED: RefreshDisplayLuminance(window); break;
@@ -593,7 +595,15 @@ void WindowContext::ProcessEvent(double time_s) {
 		switch (event->key.key) {
 #if defined(__APPLE__)
 			// winresize: F11 and Cmd+Ctrl+F (the macOS shortcut) toggle desktop fullscreen;
-			// Alt+Enter too.
+			// Alt+Enter too. Cmd+Q quits cleanly instead of being forwarded to game pad input.
+			case SDLK_Q:
+				if ((event->key.mod & SDL_KMOD_GUI) != 0) {
+					if (pressed) {
+						GameEventQuit(game);
+					}
+					return;
+				}
+				break;
 			case SDLK_F11:
 				if (pressed) {
 					ToggleDesktopFullscreen();
@@ -1444,6 +1454,7 @@ static void WindowCreate(WindowContext& context) {
 	}
 	HostInputInit(context.window);
 	InitializeSystemOverlayInput(context.window);
+	MacosMenuInit(context.window);
 	context.UpdateIcon();
 }
 
@@ -1568,6 +1579,7 @@ void WindowRunEnd() {
 
 void WindowShutdown() {
 	if (g_window != nullptr) {
+		MacosMenuShutdown();
 		HostInputShutdown();
 		Controller::EmergencyShutdown();
 		g_window.reset();

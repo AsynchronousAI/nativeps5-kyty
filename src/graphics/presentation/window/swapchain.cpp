@@ -156,12 +156,13 @@ static void NoteFrame() {
 namespace Libs::Graphics {
 
 struct Presenter::Frame {
-	VulkanImage   image;
-	vk::ImageView view         = nullptr;
-	uint64_t      present_tick = 0;
-	bool          busy         = false;
-	bool          hdr          = false;
-	bool          blank        = false;
+	VulkanImage          image;
+	vk::ImageView        view         = nullptr;
+	uint64_t             present_tick = 0;
+	bool                 busy         = false;
+	bool                 hdr          = false;
+	bool                 blank        = false;
+	MetalFx::FgSnapshot  fg_snap;
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
@@ -176,6 +177,7 @@ public:
 	~FramePool() {
 		m_scheduler.Wait(m_scheduler.CurrentTick() - 1);
 		for (auto& frame: m_frames) {
+			MetalFx::ReleaseFgSnapshot(frame->fg_snap);
 			m_window.graphic_ctx.device.destroyImageView(frame->view, nullptr);
 			if (frame->image.image != nullptr) {
 				m_window.graphic_ctx.DeleteImage(frame->image);
@@ -236,6 +238,7 @@ public:
 		if (!frame->busy) {
 			EXIT("prepared frame was released twice\n");
 		}
+		MetalFx::ReleaseFgSnapshot(frame->fg_snap);
 		frame->busy = false;
 		m_free.push_back(frame);
 	}
@@ -288,6 +291,9 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	create.initialLayout = vk::ImageLayout::eUndefined;
 	create.usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
 	               vk::ImageUsageFlagBits::eSampled;
+	if (static_cast<bool>(features & vk::FormatFeatureFlagBits::eColorAttachment)) {
+		create.usage |= vk::ImageUsageFlagBits::eColorAttachment;
+	}
 	create.sharingMode = vk::SharingMode::eExclusive;
 	create.samples     = vk::SampleCountFlagBits::e1;
 	if (!graphics.CreateImage(create, dst)) {
@@ -1697,7 +1703,14 @@ struct Presenter::Impl {
 		cache.UpdateImage(image_id);
 		return image;
 	}
-	void Present();
+	void Present(Frame* fg_prev = nullptr);
+	struct FgPair {
+		Frame* prev = nullptr;
+		Frame* cur  = nullptr;
+	};
+	bool PresentSingle(Frame* source, bool draw_system_overlay, const FgPair* fg_pair,
+	                   float fg_dt_s, bool fg_reset, Frame* fg_interp_target,
+	                   bool& fg_encoded);
 	// nps5 load card: the watchdog thread (below Presenter::Impl::Present).
 	void LoadCardLoop(std::stop_token stop);
 	// Presents the last frame with (card = true) or without the load card, only if no game flip
@@ -1714,6 +1727,9 @@ struct Presenter::Impl {
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
 	std::atomic<uint64_t> presented_overlay_revision {0};
+	uint64_t              fg_prev_flip_ns = 0;
+	float                 fg_dt_s         = 1.0f / 30.0f;
+	bool                  fg_need_reset   = true;
 	std::jthread          loadcard_thread; // last member: joined first
 };
 
@@ -2888,6 +2904,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	                              buffer);
 	if (MetalFx::Requested()) [[unlikely]] {
 		MetalFx::NoteFlip();
+		frame->fg_snap = MetalFx::TakeFlipSnapshot();
 	}
 	if (headset) {
 		// The frame holds the raw display-encoded pixels the headset needs.
@@ -2973,6 +2990,7 @@ void Presenter::Present(std::span<const Layer> layers) {
 			LoadCard::NoteGameFlip(black);
 		}
 	}
+	Frame* fg_prev = nullptr;
 	for (const auto& layer: layers) {
 		EXIT_IF(layer.bus < 0 || layer.bus >= static_cast<int>(m_impl->layers.size()));
 		auto& previous = m_impl->layers[layer.bus];
@@ -2983,12 +3001,19 @@ void Presenter::Present(std::span<const Layer> layers) {
 			continue;
 		}
 		if (previous.frame != nullptr) {
-			m_impl->frames.Release(previous.frame);
+			if (layer.bus == 0 && !hold && MetalFx::FrameGenEnabled() && fg_prev == nullptr) {
+				fg_prev = previous.frame;
+			} else {
+				m_impl->frames.Release(previous.frame);
+			}
 		}
 		previous = layer;
 	}
 	if (!hold) {
-		m_impl->Present(); // load card: a held black frame is repainted by the load card watchdog
+		m_impl->Present(fg_prev); // load card: a held black frame is repainted by the load card watchdog
+	}
+	if (fg_prev != nullptr) {
+		m_impl->frames.Release(fg_prev);
 	}
 }
 
@@ -3004,7 +3029,86 @@ void Presenter::ClearLayer(int bus) {
 	}
 }
 
-void Presenter::Impl::Present() {
+bool Presenter::Impl::PresentSingle(Frame* source, bool draw_system_overlay, const FgPair* fg_pair,
+                                      float fg_dt_s, bool fg_reset, Frame* fg_interp_target,
+                                      bool& fg_encoded) {
+	fg_encoded = false;
+	const auto overlay_visual = GetSystemOverlayVisualState();
+	for (uint32_t attempt = 0; attempt < 2; attempt++) {
+		auto status = [&] {
+			Common::DebugCounters::ScopedTimer acquire_time(
+			    Common::DebugCounters::Counter::PresentAcquireNs);
+			return swapchain.AcquireNextImage(present_scheduler);
+		}();
+		if (status == Swapchain::Status::Minimized) {
+			return false;
+		}
+		if (status != Swapchain::Status::Success) {
+			RecoverSwapchain(status);
+			if (swapchain.IsMinimized()) {
+				return false;
+			}
+			continue;
+		}
+		{
+			std::optional<RenderLockGuard> render_lock;
+			if (!PresentUnlocked()) {
+				render_lock.emplace(renderer.GetMutex());
+			}
+			LumaProbe::Instance().Collect(present_scheduler);
+			auto&  command = present_scheduler.BeginCommand();
+			Frame* shown   = source;
+			if (fg_pair != nullptr && fg_interp_target != nullptr &&
+			    MetalFx::EncodeFrameInterpolation(command, fg_pair->prev->image,
+			                                      fg_pair->cur->image,
+			                                      fg_interp_target->image, fg_pair->cur->fg_snap,
+			                                      fg_dt_s, fg_reset)) {
+				fg_encoded = true;
+				shown      = fg_interp_target;
+			}
+			const bool draw_sys = [&] {
+				Common::DebugCounters::ScopedTimer overlay_time(
+				    Common::DebugCounters::Counter::OverlayNs);
+				return draw_system_overlay && swapchain.PrepareSystemOverlay();
+			}();
+			swapchain.RecordPresentCommands(command, shown, layers[1], draw_sys);
+			const auto tick = swapchain.Submit(present_scheduler);
+			LumaProbe::Instance().Submitted(tick);
+			if (auto& dump = FrameDump::Instance(); dump.TakeRecorded()) {
+				present_scheduler.Wait(tick);
+				dump.Write();
+			}
+			if (fg_encoded && fg_interp_target != nullptr) {
+				fg_interp_target->present_tick = tick;
+			}
+			for (const auto& layer: layers) {
+				if (layer.frame != nullptr) {
+					layer.frame->present_tick = tick;
+				}
+			}
+		}
+		status = swapchain.Present();
+		if (status == Swapchain::Status::Minimized) {
+			return false;
+		}
+		if (status != Swapchain::Status::Success) {
+			RecoverSwapchain(status);
+			if (swapchain.IsMinimized()) {
+				return false;
+			}
+			continue;
+		}
+
+		presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
+		window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+	LOGF("Vulkan presentation retry exhausted; dropping frame\n");
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::DroppedPresents);
+	return false;
+}
+
+void Presenter::Impl::Present(Frame* fg_prev) {
 	KYTY_PROFILER_FUNCTION();
 	using Common::DebugCounters::Counter;
 	using Common::DebugCounters::ScopedTimer;
@@ -3017,7 +3121,7 @@ void Presenter::Impl::Present() {
 	}
 	const auto overlay_visual = GetSystemOverlayVisualState();
 	// Keep black/blank flips in the current color space; only real main-bus frames switch it.
-	const auto* main_frame = layers[0].frame;
+	auto*      main_frame  = layers[0].frame;
 	const bool hdr_changed = main_frame != nullptr && !main_frame->blank &&
 	                         swapchain.SetHdr(main_frame->hdr);
 	// Some window systems keep presenting an old swapchain after a resize.
@@ -3027,67 +3131,84 @@ void Presenter::Impl::Present() {
 	if (swapchain.IsMinimized()) {
 		return;
 	}
-	for (uint32_t attempt = 0; attempt < 2; attempt++) {
-		auto status = [&] {
-			ScopedTimer acquire_time(Counter::PresentAcquireNs);
-			return swapchain.AcquireNextImage(present_scheduler);
-		}();
-		if (status == Swapchain::Status::Minimized) {
-			return;
+	const bool draw_system_overlay = overlay_visual.active || PerformanceOverlayEnabled();
+
+	const auto now_ns = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(
+	        std::chrono::steady_clock::now().time_since_epoch())
+	        .count());
+	if (main_frame != nullptr && !main_frame->blank && fg_prev_flip_ns != 0) {
+		const float raw_dt = static_cast<float>(now_ns - fg_prev_flip_ns) * 1e-9f;
+		if (raw_dt >= 0.004f && raw_dt <= 0.25f) {
+			fg_dt_s = fg_dt_s * 0.7f + raw_dt * 0.3f;
+		} else {
+			fg_need_reset = true;
+			fg_dt_s       = 1.0f / 30.0f;
 		}
-		if (status != Swapchain::Status::Success) {
-			RecoverSwapchain(status);
-			if (swapchain.IsMinimized()) {
-				return;
-			}
-			continue;
-		}
-		{
-			std::optional<RenderLockGuard> render_lock;
-			if (!PresentUnlocked()) {
-				render_lock.emplace(renderer.GetMutex());
-			}
-			LumaProbe::Instance().Collect(present_scheduler);
-			auto& command = present_scheduler.BeginCommand();
-			if (attempt != 0) {
-			}
-			const bool draw_system_overlay = [&] {
-				ScopedTimer overlay_time(Counter::OverlayNs);
-				return (overlay_visual.active || PerformanceOverlayEnabled()) &&
-				       swapchain.PrepareSystemOverlay();
-			}();
-			swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
-			                                draw_system_overlay);
-			const auto tick = swapchain.Submit(present_scheduler);
-			LumaProbe::Instance().Submitted(tick);
-			if (auto& dump = FrameDump::Instance(); dump.TakeRecorded()) {
-				present_scheduler.Wait(tick);
-				dump.Write();
-			}
-			for (const auto& layer: layers) {
-				if (layer.frame != nullptr) {
-					layer.frame->present_tick = tick;
+	}
+	if (main_frame != nullptr && !main_frame->blank) {
+		fg_prev_flip_ns = now_ns;
+	}
+
+	const bool can_fg =
+	    MetalFx::FrameGenEnabled() && fg_prev != nullptr && main_frame != nullptr &&
+	    !fg_prev->blank && !main_frame->blank && main_frame->fg_snap.Valid() &&
+	    !main_frame->fg_snap.cut &&
+	    fg_prev->image.extent.width == main_frame->image.extent.width &&
+	    fg_prev->image.extent.height == main_frame->image.extent.height &&
+	    fg_prev->image.format == main_frame->image.format;
+
+	if (can_fg) {
+		const vk::Extent2D ext {main_frame->image.extent.width, main_frame->image.extent.height};
+		Frame*             fg_interp = frames.Acquire(ext, main_frame->image.format);
+		fg_interp->Configure(window.graphic_ctx, ext, main_frame->image.format);
+		fg_interp->hdr   = main_frame->hdr;
+		fg_interp->blank = false;
+
+		bool         fg_encoded = false;
+		const FgPair fg_pair {fg_prev, main_frame};
+		const bool   first_ok = PresentSingle(main_frame, draw_system_overlay, &fg_pair, fg_dt_s,
+		                                    fg_need_reset, fg_interp, fg_encoded);
+		fg_need_reset         = false;
+		if (first_ok && fg_encoded) {
+			if (MetalFx::FrameGenPacingEnabled()) {
+				const auto half_ns = std::min<int64_t>(
+				    static_cast<int64_t>(fg_dt_s * 0.48f * 1e9f), 22'000'000LL);
+				const auto end_ns = static_cast<int64_t>(now_ns) + half_ns;
+				for (;;) {
+					const auto cur_ns = static_cast<int64_t>(
+					    std::chrono::duration_cast<std::chrono::nanoseconds>(
+					        std::chrono::steady_clock::now().time_since_epoch())
+					        .count());
+					if (cur_ns >= end_ns || window.loop.need_exit) {
+						break;
+					}
+					const auto rem_us = std::min<int64_t>((end_ns - cur_ns) / 1000, 2000);
+					if (rem_us > 0) {
+						std::this_thread::sleep_for(std::chrono::microseconds(rem_us));
+					}
 				}
 			}
+			bool dummy = false;
+			(void)PresentSingle(main_frame, draw_system_overlay, nullptr, fg_dt_s, false, nullptr,
+			                    dummy);
+			MetalFx::RecordFrameGenShown(true);
+		} else {
+			MetalFx::RecordFrameGenShown(false);
 		}
-		status = swapchain.Present();
-		if (status == Swapchain::Status::Minimized) {
-			return;
-		}
-		if (status != Swapchain::Status::Success) {
-			RecoverSwapchain(status);
-			if (swapchain.IsMinimized()) {
-				return;
-			}
-			continue;
-		}
-
-		presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
-		window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
+		frames.Release(fg_interp);
 		return;
 	}
-	LOGF("Vulkan presentation retry exhausted; dropping frame\n");
-	Common::DebugCounters::Add(Common::DebugCounters::Counter::DroppedPresents);
+
+	if (MetalFx::FrameGenEnabled() && main_frame != nullptr && !main_frame->blank &&
+	    (!main_frame->fg_snap.Valid() || main_frame->fg_snap.cut)) {
+		fg_need_reset = true;
+	}
+	bool dummy = false;
+	(void)PresentSingle(main_frame, draw_system_overlay, nullptr, fg_dt_s, false, nullptr, dummy);
+	if (MetalFx::FrameGenEnabled()) {
+		MetalFx::RecordFrameGenShown(false);
+	}
 }
 
 bool Presenter::Impl::PresentLoadCard(uint64_t seq, bool card) {
