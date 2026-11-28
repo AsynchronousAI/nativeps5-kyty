@@ -16,6 +16,7 @@
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
+#include "gpu_blit_shaders/gpu_fg_clamp_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_downscale_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -1569,6 +1570,31 @@ private:
 	std::vector<Entry> m_pending;
 };
 
+// nps5 KYTY_METALFX_FG_CLAMP (default 1; 0 off): a full-screen pass after the MetalFX interpolation
+// that replaces every pixel of the interpolated frame whose colour is far outside what the two real
+// frames show around it (gpu_fg_clamp.frag). KYTY_METALFX_FG_CLAMP_THRESHOLD (default 0.06): how
+// far outside the neighbourhood's per-channel range, in colour units, starts the replacement (it is
+// complete at twice the value). KYTY_METALFX_FG_CLAMP_RADIUS (default 3): neighbourhood spacing in
+// pixels (a 3x3 grid of taps).
+class FgClamp final {
+public:
+	FgClamp()  = default;
+	~FgClamp() = default;
+	KYTY_CLASS_NO_COPY(FgClamp);
+
+	void Record(vk::Device device, vk::CommandBuffer command, vk::ImageView interpolated,
+	            vk::ImageView previous, vk::ImageView current, vk::ImageView target,
+	            vk::Format target_format, vk::Extent2D extent);
+	void Release(vk::Device device);
+
+private:
+	vk::Sampler             m_sampler     = nullptr;
+	vk::DescriptorSetLayout m_descriptors = nullptr;
+	vk::PipelineLayout      m_layout      = nullptr;
+	vk::Pipeline            m_pipeline    = nullptr;
+	vk::Format              m_format      = vk::Format::eUndefined;
+};
+
 class Swapchain final {
 public:
 	enum class Status : uint8_t { Success, Recreate, SurfaceLost, Minimized };
@@ -1587,6 +1613,11 @@ public:
 	[[nodiscard]] bool   PrepareSystemOverlay();
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay);
+	/// Records the interpolation clean-up: `out` receives `interpolated` with implausible pixels
+	/// replaced by the average of `previous` and `current` (KYTY_METALFX_FG_CLAMP).
+	void                 RecordFgClamp(CommandBuffer& command, Presenter::Frame* previous,
+	                                   Presenter::Frame* current, Presenter::Frame* interpolated,
+	                                   Presenter::Frame* out);
 	uint64_t Submit(CommandScheduler& scheduler);
 	[[nodiscard]] Status Present();
 
@@ -1635,6 +1666,7 @@ private:
 	vk::Pipeline                   m_overlay_pipeline    = nullptr;
 	vk::Sampler                    m_overlay_sampler     = nullptr;
 	PresentFilter                  m_filter; // KYTY_PRESENT_BOX_DOWNSCALE
+	FgClamp                        m_fg_clamp; // KYTY_METALFX_FG_CLAMP
 	uint32_t                       m_image_index         = 0;
 	uint32_t                       m_frame_index         = 0;
 };
@@ -1996,6 +2028,7 @@ void Swapchain::Destroy() {
 	m_overlay_descriptors = nullptr;
 	m_overlay_sampler     = nullptr;
 	m_filter.Release(graphics.device);
+	m_fg_clamp.Release(graphics.device);
 
 	for (const auto semaphore: m_image_acquired) {
 		if (semaphore != nullptr) {
@@ -2339,6 +2372,173 @@ void PresentFilter::Release(vk::Device device) {
 	m_descriptors = nullptr;
 	m_sampler     = nullptr;
 	m_format      = vk::Format::eUndefined;
+}
+
+static bool FgClampEnabled() {
+	static const bool enabled = [] {
+		const auto* value = std::getenv("KYTY_METALFX_FG_CLAMP");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
+static float FgClampEnv(const char* name, float fallback, float low, float high) {
+	const auto* value  = std::getenv(name);
+	const float parsed = value != nullptr ? std::strtof(value, nullptr) : -1.0f;
+	return parsed >= low && parsed <= high ? parsed : fallback;
+}
+
+void FgClamp::Record(vk::Device device, vk::CommandBuffer command, vk::ImageView interpolated,
+                     vk::ImageView previous, vk::ImageView current, vk::ImageView target,
+                     vk::Format target_format, vk::Extent2D extent) {
+	struct Constants {
+		int32_t size[2];
+		float   threshold;
+		float   radius;
+	};
+	static_assert(sizeof(Constants) == 16);
+	if (m_layout == nullptr) {
+		vk::SamplerCreateInfo sampler {};
+		sampler.magFilter    = vk::Filter::eNearest;
+		sampler.minFilter    = vk::Filter::eNearest;
+		sampler.mipmapMode   = vk::SamplerMipmapMode::eNearest;
+		sampler.addressModeU = vk::SamplerAddressMode::eClampToEdge;
+		sampler.addressModeV = vk::SamplerAddressMode::eClampToEdge;
+		sampler.addressModeW = vk::SamplerAddressMode::eClampToEdge;
+		RequireVulkanSuccess(device.createSampler(&sampler, nullptr, &m_sampler),
+		                     "create frame generation clamp sampler");
+		const std::array bindings {
+		    vk::DescriptorSetLayoutBinding {0, vk::DescriptorType::eCombinedImageSampler, 1,
+			                                vk::ShaderStageFlagBits::eFragment},
+		    vk::DescriptorSetLayoutBinding {1, vk::DescriptorType::eCombinedImageSampler, 1,
+			                                vk::ShaderStageFlagBits::eFragment},
+		    vk::DescriptorSetLayoutBinding {2, vk::DescriptorType::eCombinedImageSampler, 1,
+			                                vk::ShaderStageFlagBits::eFragment}};
+		vk::DescriptorSetLayoutCreateInfo descriptors {};
+		descriptors.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+		descriptors.bindingCount = static_cast<uint32_t>(bindings.size());
+		descriptors.pBindings    = bindings.data();
+		RequireVulkanSuccess(
+		    device.createDescriptorSetLayout(&descriptors, nullptr, &m_descriptors),
+		    "create frame generation clamp descriptor layout");
+		const vk::PushConstantRange  constants {vk::ShaderStageFlagBits::eFragment, 0,
+		                                        sizeof(Constants)};
+		vk::PipelineLayoutCreateInfo layout {};
+		layout.setLayoutCount         = 1;
+		layout.pSetLayouts            = &m_descriptors;
+		layout.pushConstantRangeCount = 1;
+		layout.pPushConstantRanges    = &constants;
+		RequireVulkanSuccess(device.createPipelineLayout(&layout, nullptr, &m_layout),
+		                     "create frame generation clamp pipeline layout");
+	}
+	if (m_pipeline != nullptr && m_format != target_format) {
+		device.destroyPipeline(m_pipeline, nullptr);
+		m_pipeline = nullptr;
+	}
+	if (m_pipeline == nullptr) {
+		m_pipeline = CreateFullscreenPipeline(device, m_layout, GPU_FG_CLAMP_SPV, target_format);
+		m_format   = target_format;
+	}
+
+	const std::array images {
+	    vk::DescriptorImageInfo {m_sampler, interpolated, vk::ImageLayout::eShaderReadOnlyOptimal},
+	    vk::DescriptorImageInfo {m_sampler, previous, vk::ImageLayout::eShaderReadOnlyOptimal},
+	    vk::DescriptorImageInfo {m_sampler, current, vk::ImageLayout::eShaderReadOnlyOptimal}};
+	std::array<vk::WriteDescriptorSet, 3> writes {};
+	for (uint32_t i = 0; i < writes.size(); ++i) {
+		writes[i].dstBinding      = i;
+		writes[i].descriptorCount = 1;
+		writes[i].descriptorType  = vk::DescriptorType::eCombinedImageSampler;
+		writes[i].pImageInfo      = &images[i];
+	}
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_layout, 0,
+	                             static_cast<uint32_t>(writes.size()), writes.data());
+	static const float threshold =
+	    FgClampEnv("KYTY_METALFX_FG_CLAMP_THRESHOLD", 0.06f, 0.001f, 1.0f);
+	static const float radius = FgClampEnv("KYTY_METALFX_FG_CLAMP_RADIUS", 3.0f, 1.0f, 16.0f);
+	const Constants    constants {
+	    {static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height)},
+	    threshold,
+	    radius};
+	command.pushConstants(m_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(constants),
+	                      &constants);
+	command.bindPipeline(vk::PipelineBindPoint::eGraphics, m_pipeline);
+	vk::RenderingAttachmentInfo attachment {};
+	attachment.imageView   = target;
+	attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+	attachment.loadOp      = vk::AttachmentLoadOp::eDontCare;
+	attachment.storeOp     = vk::AttachmentStoreOp::eStore;
+	vk::RenderingInfo rendering {};
+	rendering.renderArea.extent    = extent;
+	rendering.layerCount           = 1;
+	rendering.colorAttachmentCount = 1;
+	rendering.pColorAttachments    = &attachment;
+	command.beginRendering(&rendering);
+	const vk::Viewport viewport {
+	    0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height),
+	    0.0f, 1.0f};
+	const vk::Rect2D scissor {{0, 0}, extent};
+	command.setViewport(0, 1, &viewport);
+	command.setScissor(0, 1, &scissor);
+	command.draw(3, 1, 0, 0);
+	command.endRendering();
+}
+
+void FgClamp::Release(vk::Device device) {
+	device.destroyPipeline(m_pipeline, nullptr);
+	device.destroyPipelineLayout(m_layout, nullptr);
+	device.destroyDescriptorSetLayout(m_descriptors, nullptr);
+	device.destroySampler(m_sampler, nullptr);
+	m_pipeline    = nullptr;
+	m_layout      = nullptr;
+	m_descriptors = nullptr;
+	m_sampler     = nullptr;
+	m_format      = vk::Format::eUndefined;
+}
+
+static void EnsureFrameView(vk::Device device, Presenter::Frame* frame) {
+	if (frame->view != nullptr) {
+		return;
+	}
+	vk::ImageViewCreateInfo view {};
+	view.image            = frame->image.image;
+	view.viewType         = vk::ImageViewType::e2D;
+	view.format           = frame->image.format;
+	view.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+	RequireVulkanSuccess(device.createImageView(&view, nullptr, &frame->view),
+	                     "create frame generation clamp view");
+}
+
+void Swapchain::RecordFgClamp(CommandBuffer& command, Presenter::Frame* previous,
+                              Presenter::Frame* current, Presenter::Frame* interpolated,
+                              Presenter::Frame* out) {
+	command.EndRendering();
+	auto       vk_command = command.Handle();
+	const auto device     = m_window.graphic_ctx.device;
+	for (auto* frame: {previous, current, interpolated, out}) {
+		EnsureFrameView(device, frame);
+	}
+	// The interpolation wrote `interpolated` from a compute dispatch of the driver: a full memory
+	// barrier makes those writes visible to the sampled reads below.
+	const vk::MemoryBarrier2 barrier {.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
+	                                  .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+	                                  .dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
+	                                  .dstAccessMask = vk::AccessFlagBits2::eMemoryRead |
+	                                                   vk::AccessFlagBits2::eMemoryWrite};
+	vk_command.pipelineBarrier2(
+	    vk::DependencyInfo {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+	previous->Transit(vk_command, vk::ImageLayout::eShaderReadOnlyOptimal,
+	                  vk::AccessFlagBits2::eShaderRead);
+	current->Transit(vk_command, vk::ImageLayout::eShaderReadOnlyOptimal,
+	                 vk::AccessFlagBits2::eShaderRead);
+	interpolated->Transit(vk_command, vk::ImageLayout::eShaderReadOnlyOptimal,
+	                      vk::AccessFlagBits2::eShaderRead);
+	out->Transit(vk_command, vk::ImageLayout::eColorAttachmentOptimal,
+	             vk::AccessFlagBits2::eColorAttachmentWrite);
+	m_fg_clamp.Record(device, vk_command, interpolated->view, previous->view, current->view,
+	                  out->view, out->image.format,
+	                  vk::Extent2D {out->image.extent.width, out->image.extent.height});
+	command.ForgetBoundState();
 }
 
 // The game frame's rectangle in the swapchain image: the window's whole extent with --stretch,
@@ -3066,6 +3266,20 @@ bool Presenter::Impl::PresentSingle(Frame* source, bool draw_system_overlay, con
 				fg_encoded = true;
 				shown      = fg_interp_target;
 			}
+			// KYTY_METALFX_FG_CLAMP: replace the interpolated pixels the two real frames cannot
+			// explain (flat background colour on face screens, smeared translucency).
+			Frame* fg_clean = nullptr;
+			if (fg_encoded && shown == fg_interp_target && FgClampEnabled()) {
+				const vk::Extent2D ext {fg_interp_target->image.extent.width,
+				                        fg_interp_target->image.extent.height};
+				fg_clean = frames.Acquire(ext, fg_interp_target->image.format);
+				fg_clean->Configure(window.graphic_ctx, ext, fg_interp_target->image.format);
+				fg_clean->hdr   = fg_interp_target->hdr;
+				fg_clean->blank = false;
+				swapchain.RecordFgClamp(command, fg_pair->prev, fg_pair->cur, fg_interp_target,
+				                        fg_clean);
+				shown = fg_clean;
+			}
 			const bool draw_sys = [&] {
 				Common::DebugCounters::ScopedTimer overlay_time(
 				    Common::DebugCounters::Counter::OverlayNs);
@@ -3080,6 +3294,10 @@ bool Presenter::Impl::PresentSingle(Frame* source, bool draw_system_overlay, con
 			}
 			if (fg_encoded && fg_interp_target != nullptr) {
 				fg_interp_target->present_tick = tick;
+			}
+			if (fg_clean != nullptr) {
+				fg_clean->present_tick = tick;
+				frames.Release(fg_clean);
 			}
 			for (const auto& layer: layers) {
 				if (layer.frame != nullptr) {
