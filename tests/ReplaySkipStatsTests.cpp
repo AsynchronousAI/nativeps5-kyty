@@ -42,6 +42,19 @@ int main() {
 	      "only the first 8 samples are kept");
 	Check(summary.find("skip-dispatch") == std::string::npos, "zero reasons omitted");
 	Check(summary.find("input-size 1 [0000000000000001]") != std::string::npos, "sample without detail");
+
+	// The replay's count after a compile: a new permutation is built; none new but one returned
+	// (another thread published it meanwhile) is present; nothing returned is skipped.
+	Check(ClassifyReplayPublish(true, true) == ReplayPublishOutcome::Built, "published new: built");
+	Check(ClassifyReplayPublish(true, false) == ReplayPublishOutcome::Built, "published new, no pointer: built");
+	Check(ClassifyReplayPublish(false, true) == ReplayPublishOutcome::Present, "raced publisher: present");
+	Check(ClassifyReplayPublish(false, false) == ReplayPublishOutcome::Skipped, "nothing returned: skipped");
+
+	// The pipeline replay's not-published reason.
+	Check(ReplayNotPublishedReason(0, true, 0x52) == "no identity", "no identity wins");
+	Check(ReplayNotPublishedReason(0x2222, false, 0) == "no module with this identity", "no module");
+	Check(ReplayNotPublishedReason(0x2222, true, 0xabc) == "the module has bindings 0000000000000abc",
+	      "other bindings named, 16 hex digits");
 	std::printf("replay skip stats tests passed\n");
 	return 0;
 }

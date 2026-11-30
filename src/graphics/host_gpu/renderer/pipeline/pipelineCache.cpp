@@ -5740,14 +5740,15 @@ struct PipelineCache::ProgramCache {
 		    CompileAndPublish(params, input_info, entry.push_data_cursor, key, runtime,
 		                      ShaderRecompiler::IR::ThreadEvaluationScratch(), scratch, prep,
 		                      attempt, true, false, true);
-		if (!scratch.published_new) {
-			// Another thread published this very permutation while this one was on its way (two
-			// list entries that derive one key, or the command processor's own compile): it is
-			// there, like the entry FindPermutation finds above. Counted as present, not skipped
-			// (ASTRO: 6 to 12 of 1620 per prepare, by the race, failed "requested == built").
-			if (published != nullptr) return Outcome::Present;
-			g_replay_skips.Note(ReplaySkipReason::NotPublished, source.hash);
-			return Outcome::Skipped;
+		// A permutation another thread published meanwhile is present, like the entry
+		// FindPermutation finds above (ASTRO: 6 to 12 of 1620 per prepare, by the race, failed
+		// "requested == built"); ClassifyReplayPublish, replaySkipStats.h.
+		switch (ClassifyReplayPublish(scratch.published_new, published != nullptr)) {
+			case ReplayPublishOutcome::Built: break;
+			case ReplayPublishOutcome::Present: return Outcome::Present;
+			case ReplayPublishOutcome::Skipped:
+				g_replay_skips.Note(ReplaySkipReason::NotPublished, source.hash);
+				return Outcome::Skipped;
 		}
 		g_compile_totals.replayed.fetch_add(1, std::memory_order_relaxed);
 		if (published != nullptr) {
@@ -9032,9 +9033,7 @@ struct PipelineCache::JournalReplay {
 		PipelineCacheLog("Pipeline replay: not published: {} record {:016x} stage {} identity {:016x} bindings {:016x}"
 		                 " module {:016x}: {}",
 		                 item.from_list ? "list" : "journal", key, stage, identity.first, identity.second, hash,
-		                 identity.first == 0 ? "no identity"
-		                 : !present          ? "no module with this identity"
-		                                     : fmt::format("the module has bindings {:016x}", bindings));
+		                 ReplayNotPublishedReason(identity.first, present, bindings));
 	}
 
 	void NoteReplayKey(uint64_t key) {

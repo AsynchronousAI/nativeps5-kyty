@@ -24,9 +24,38 @@ enum class ReplaySkipReason : uint32_t {
 	KeyStatic,      // rebuilt key: static state words differ from the stored ones
 	KeyCodeSize,    // rebuilt key: code size differs
 	SkipDispatch,   // the program was marked skip (ray tracing etc.)
-	NotPublished,   // compile ran but published nothing new (raced with another publisher / failed)
+	NotPublished,   // compile ran, published nothing new and returned no permutation
 	Count,
 };
+
+// How the shader precompile replay counts one entry once its compile returned. A new permutation
+// is built. Nothing new but a permutation returned: another thread published this very permutation
+// while this one was on its way (two list entries that derive one key, or the command processor's
+// own compile), so it is present, like one the replay finds before compiling. Nothing returned:
+// skipped (not-published).
+enum class ReplayPublishOutcome : uint32_t {
+	Built,
+	Present,
+	Skipped,
+};
+
+inline ReplayPublishOutcome ClassifyReplayPublish(bool published_new, bool has_permutation) {
+	if (published_new) return ReplayPublishOutcome::Built;
+	return has_permutation ? ReplayPublishOutcome::Present : ReplayPublishOutcome::Skipped;
+}
+
+// Why a pipeline replay record's stage has no module (the "not published" line,
+// KYTY_PIPELINE_REPLAY_MISSING_LOG): the record names no identity, no module carries the identity,
+// or the module published for it has other bindings.
+inline std::string ReplayNotPublishedReason(uint64_t identity, bool module_present,
+                                            uint64_t module_bindings) {
+	if (identity == 0) return "no identity";
+	if (!module_present) return "no module with this identity";
+	char text[64];
+	std::snprintf(text, sizeof(text), "the module has bindings %016llx",
+	              static_cast<unsigned long long>(module_bindings));
+	return text;
+}
 
 inline const char* ReplaySkipReasonName(ReplaySkipReason reason) {
 	switch (reason) {
