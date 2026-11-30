@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -179,6 +181,44 @@ public:
 
 private:
 	std::vector<std::pair<T, uint64_t>> m_items;
+};
+
+// Pins that a background optimized compile holds on the shader modules it is built from, for
+// every stage or for none. The optimized compile runs after the unoptimized build has returned,
+// and the renderer destroys some modules as soon as that build returns: the rect-list
+// tessellation stages and the per-vertex geometry stage (pipeline/shaders.cpp). An optimized
+// compile from such a module reads freed memory in the driver (Sons of Sparta, 2026-11-30:
+// signal 11 in nir_shader_clone on kyty:PipelineOptimizer). So only modules that the module
+// registry can pin qualify: registered program modules, whose destruction waits for the last
+// unpin. A pipeline with any other module is built optimized as usual. Unpins on destruction.
+template <class Module>
+class FastFirstStagePins {
+public:
+	using UnpinFn = std::function<void(Module)>;
+
+	// Null, with nothing left pinned, when `pin` refuses one of `modules`.
+	template <class Pin>
+	[[nodiscard]] static std::shared_ptr<FastFirstStagePins> TryPinAll(std::span<const Module> modules,
+	                                                                     Pin&& pin, UnpinFn unpin) {
+		std::shared_ptr<FastFirstStagePins> pins(new FastFirstStagePins(std::move(unpin)));
+		pins->m_pinned.reserve(modules.size());
+		for (const auto& module: modules) {
+			if (!pin(module)) return nullptr; // the destructor unpins the ones taken so far
+			pins->m_pinned.push_back(module);
+		}
+		return pins;
+	}
+	FastFirstStagePins(const FastFirstStagePins&)            = delete;
+	FastFirstStagePins& operator=(const FastFirstStagePins&) = delete;
+	~FastFirstStagePins() {
+		for (const auto& module: m_pinned) m_unpin(module);
+	}
+	[[nodiscard]] size_t Count() const { return m_pinned.size(); }
+
+private:
+	explicit FastFirstStagePins(UnpinFn unpin): m_unpin(std::move(unpin)) {}
+	std::vector<Module> m_pinned;
+	UnpinFn             m_unpin;
 };
 
 // Bounded background optimization. A slot is reserved (TryReserve) before the fast build so the

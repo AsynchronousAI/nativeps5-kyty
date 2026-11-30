@@ -5,6 +5,8 @@
 #include <barrier>
 #include <cstdio>
 #include <future>
+#include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -208,10 +210,141 @@ int main() {
 		CHECK(FormatPipelineStats(lower, now, 0, 10.0).find("gfx 0 (hit 0") != std::string::npos);
 	}
 
+	// Stage pins (Sons of Sparta crash, 2026-11-30): a background optimized compile must not use a
+	// shader module that is destroyed after the unoptimized build returns. A fake of the module
+	// registry (pipelineCache.cpp ShaderModuleRegistry): registered modules can be pinned, and a
+	// destroyed pinned module dies at its last unpin; transient modules (the rect-list TCS/TES)
+	// are never registered and are destroyed right after the build.
+	{
+		struct FakeRegistry {
+			struct Info {
+				int  pins   = 0;
+				bool doomed = false;
+			};
+			std::mutex          mutex;
+			std::map<int, Info> registered;
+			std::map<int, bool> alive; // every module ever created
+			void Create(int m, bool registered_module) {
+				std::scoped_lock lock(mutex);
+				alive[m] = true;
+				if (registered_module) registered[m] = {};
+			}
+			bool Pin(int m) {
+				std::scoped_lock lock(mutex);
+				auto found = registered.find(m);
+				if (found == registered.end() || found->second.doomed) return false;
+				found->second.pins++;
+				return true;
+			}
+			void Unpin(int m) {
+				std::scoped_lock lock(mutex);
+				auto found = registered.find(m);
+				if (found == registered.end() || --found->second.pins != 0 || !found->second.doomed) return;
+				registered.erase(found);
+				alive[m] = false;
+			}
+			void Destroy(int m) { // ShaderModuleRegistry::Destroy, or a plain destroy if unregistered
+				std::scoped_lock lock(mutex);
+				auto found = registered.find(m);
+				if (found != registered.end()) {
+					if (found->second.pins != 0) {
+						found->second.doomed = true;
+						return;
+					}
+					registered.erase(found);
+				}
+				alive[m] = false;
+			}
+			int Pins(int m) {
+				std::scoped_lock lock(mutex);
+				auto found = registered.find(m);
+				return found == registered.end() ? -1 : found->second.pins;
+			}
+			bool Alive(int m) {
+				std::scoped_lock lock(mutex);
+				return alive[m];
+			}
+		} registry;
+		const auto pin   = [&](int m) { return registry.Pin(m); };
+		const auto unpin = [&](int m) { registry.Unpin(m); };
+		constexpr int VS = 1, PS = 2, TCS = 3, TES = 4;
+		registry.Create(VS, true);
+		registry.Create(PS, true);
+
+		// A rect-list pipeline: VS, transient TCS and TES, PS. Not eligible, and nothing stays pinned.
+		registry.Create(TCS, false);
+		registry.Create(TES, false);
+		{
+			const std::vector<int> stages {VS, TCS, TES, PS};
+			CHECK(FastFirstStagePins<int>::TryPinAll(stages, pin, unpin) == nullptr);
+			CHECK(registry.Pins(VS) == 0);
+			CHECK(registry.Pins(PS) == 0);
+		}
+		registry.Destroy(TCS); // shaders.cpp destroy_tess_modules
+		registry.Destroy(TES);
+
+		// An ordinary VS+PS pipeline: pinned while its optimized compile is queued or running. The
+		// program cache destroying the VS meanwhile is deferred to the last unpin, so the worker
+		// never sees a dead module.
+		{
+			const std::vector<int> stages {VS, PS};
+			auto                   pins = FastFirstStagePins<int>::TryPinAll(stages, pin, unpin);
+			CHECK(pins != nullptr);
+			CHECK(pins != nullptr && pins->Count() == 2);
+			CHECK(registry.Pins(VS) == 1 && registry.Pins(PS) == 1);
+
+			FastFirstScheduler scheduler(1, 4);
+			std::promise<void> destroyed;
+			auto               destroyed_future = destroyed.get_future().share();
+			std::atomic<bool>  saw_alive {false};
+			CHECK(scheduler.TryReserve());
+			// The capture is the EnqueueGraphics one: the pins move into the task.
+			CHECK(scheduler.Submit([&, destroyed_future, pins = std::move(pins)] {
+				destroyed_future.wait();
+				saw_alive = registry.Alive(VS) && registry.Alive(PS);
+			}));
+			registry.Destroy(VS); // concurrent program-cache destroy: only doomed
+			CHECK(registry.Alive(VS));
+			// A doomed module cannot be pinned by a later pipeline.
+			CHECK(FastFirstStagePins<int>::TryPinAll(std::vector<int> {VS, PS}, pin, unpin) == nullptr);
+			CHECK(registry.Pins(PS) == 1);
+			destroyed.set_value();
+			scheduler.Stop(1000);
+			CHECK(saw_alive.load());
+			CHECK(!registry.Alive(VS)); // destroyed at the task's unpin
+			CHECK(registry.Pins(PS) == 0);
+		}
+
+		// A task dropped at exit (drain deadline passed) still releases its pins.
+		{
+			registry.Create(5, true);
+			FastFirstScheduler scheduler(1, 4);
+			std::promise<void> go;
+			auto               go_future = go.get_future().share();
+			CHECK(scheduler.TryReserve());
+			CHECK(scheduler.Submit([go_future] { go_future.wait(); }));
+			auto pins = FastFirstStagePins<int>::TryPinAll(std::vector<int> {5}, pin, unpin);
+			CHECK(pins != nullptr);
+			CHECK(scheduler.TryReserve());
+			bool ran = false;
+			CHECK(scheduler.Submit([&ran, pins = std::move(pins)] { ran = true; }));
+			std::thread release([&] {
+				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+				go.set_value();
+			});
+			scheduler.Stop(0);
+			release.join();
+			CHECK(!ran);
+			CHECK(registry.Pins(5) == 0);
+		}
+		// No stages: nothing to pin.
+		CHECK(FastFirstStagePins<int>::TryPinAll(std::vector<int> {}, pin, unpin) != nullptr);
+	}
+
 	if (g_failed != 0) {
 		std::printf("PipelineFastFirstTests: %d checks failed\n", g_failed);
 		return 1;
 	}
-	std::puts("Pipeline fast-first: retire list, log gate, report, cap, parallelism, drain and the stats line passed");
+	std::puts("Pipeline fast-first: retire list, log gate, report, cap, parallelism, drain, the stats line and the stage pins passed");
 	return 0;
 }

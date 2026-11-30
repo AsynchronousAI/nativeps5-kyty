@@ -6571,6 +6571,8 @@ struct PipelineCache::FastFirstState {
 	// What a fast build hands to the code that publishes the pipeline.
 	struct GraphicsFast {
 		std::shared_ptr<GraphicsPipelineSnapshot> snapshot;
+		// The snapshot's stage modules, pinned until the optimized compile is done or dropped.
+		std::shared_ptr<FastFirstStagePins<vk::ShaderModule>> pins;
 		uint64_t                                  fast_ns   = 0;
 		uint64_t                                  key       = 0;     // GraphicsContent::key
 		bool                                      cache_hit = false; // a probe found it cached
@@ -6674,6 +6676,14 @@ struct PipelineCache::FastFirstState {
 			if (cached != nullptr) device.destroyPipeline(cached, nullptr);
 			if (known) g_compile_totals.known_misses.fetch_add(1, std::memory_order_relaxed);
 		}
+		// The optimized compile runs from the snapshot's modules after this build has returned: pin
+		// them, or build optimized now when one is not a registered module (FastFirstStagePins).
+		auto pins = PinStageModules(snapshot->Info());
+		if (pins == nullptr) {
+			counters.ineligible.fetch_add(1, std::memory_order_relaxed);
+			NoteUnpinned();
+			return plain();
+		}
 		if (!scheduler.TryReserve()) {
 			counters.cap_fallbacks.fetch_add(1, std::memory_order_relaxed);
 			return plain();
@@ -6699,6 +6709,7 @@ struct PipelineCache::FastFirstState {
 			return plain();
 		}
 		out.snapshot = std::move(snapshot);
+		out.pins     = std::move(pins);
 		out.fast_ns  = CompileClockNs() - begin;
 		if (PaceLog::StallTraceEnabled()) {
 			uint64_t words = 0;
@@ -6711,6 +6722,27 @@ struct PipelineCache::FastFirstState {
 		counters.graphics_fast.fetch_add(1, std::memory_order_relaxed);
 		counters.fast_ns.fetch_add(out.fast_ns, std::memory_order_relaxed);
 		return result;
+	}
+
+	[[nodiscard]] std::shared_ptr<FastFirstStagePins<vk::ShaderModule>>
+	PinStageModules(const vk::GraphicsPipelineCreateInfo& info) const {
+		std::vector<vk::ShaderModule> modules(info.stageCount);
+		for (uint32_t i = 0; i < info.stageCount; i++) modules[i] = info.pStages[i].module;
+		return FastFirstStagePins<vk::ShaderModule>::TryPinAll(
+		    modules, [](vk::ShaderModule module) { return g_shader_modules.PinModule(module); },
+		    [device = cache.m_graphics.device](vk::ShaderModule module) {
+			    g_shader_modules.Unpin(device, module);
+		    });
+	}
+	// A few lines and then powers of two: proves the path in a run log.
+	static void NoteUnpinned() {
+		static std::atomic<uint32_t> count {0};
+		const auto                   n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (n <= 4 || (n & (n - 1)) == 0) {
+			std::printf("nps5: pipeline fast-first: a pipeline with a transient shader module "
+			            "(rect-list or per-vertex stage) is built optimized as usual (%u so far)\n",
+			            n);
+		}
 	}
 
 	vk::Result CreateCompute(const vk::ComputePipelineCreateInfo& info, uint64_t key, vk::Pipeline* pipeline,
@@ -6786,7 +6818,8 @@ struct PipelineCache::FastFirstState {
 		const auto fast_ns = in.fast_ns;
 		const auto known   = in.key;
 		scheduler.Submit(
-		    [this, key, fast, fast_ns, known, vs_hash, ps_hash, snapshot = std::move(in.snapshot)] {
+		    [this, key, fast, fast_ns, known, vs_hash, ps_hash, snapshot = std::move(in.snapshot),
+		     pins = std::move(in.pins)] {
 			    Common::CrashContext::Scope note("graphics pipeline optimized build (VS, PS)", vs_hash,
 			                                     ps_hash);
 			    LOGF("PipelineTrace: graphics optimized build begin VS=0x%016" PRIx64
