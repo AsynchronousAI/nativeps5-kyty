@@ -400,7 +400,8 @@ std::vector<uint8_t> EncodePipelineJournalPayload(const std::string& level, std:
 
 namespace PipelineList {
 
-uint64_t ReplayRecordHash(std::span<const std::pair<uint64_t, uint64_t>> identities, std::span<const uint32_t> words) {
+uint64_t ReplayRecordHash(std::span<const std::pair<uint64_t, uint64_t>> identities,
+                          std::span<const uint32_t>                      words) {
 	// Field by field (std::pair may be padded); the stage count separates the two parts.
 	std::vector<uint64_t> head;
 	head.reserve(1 + identities.size() * 2);
@@ -425,7 +426,8 @@ MipStatsTwinIdentities(std::span<const std::pair<uint64_t, uint64_t>> identities
 std::vector<ReplayTwin> MissingMipStatsTwins(std::span<const ReplayRecordView> records) {
 	std::unordered_set<uint64_t> present;
 	present.reserve(records.size() * 2);
-	for (const auto& record: records) present.insert(ReplayRecordHash(record.identities, record.words));
+	for (const auto& record: records)
+		present.insert(ReplayRecordHash(record.identities, record.words));
 	std::vector<ReplayTwin> twins;
 	for (size_t i = 0; i < records.size(); i++) {
 		auto identities = MipStatsTwinIdentities(records[i].identities);

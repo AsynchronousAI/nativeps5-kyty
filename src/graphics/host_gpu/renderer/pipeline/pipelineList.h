@@ -129,14 +129,16 @@ inline constexpr uint32_t StateFormat = 1;
 
 // KYTY_PIPELINE_LIST_TWINS (pipelineCache.cpp, the list replay): a draw runs its pixel program's
 // mip-statistics variant or the feedback-free "plain" one depending on the images bound to it
-// (renderDraw.cpp), so one recorded pipeline exists in two forms that differ only in the pixel stage's
-// module, identity ^ PlainModuleIdentitySalt. A list holds the form its recording sessions saw. The twin
-// of a replay record: the same stages with the last stage's identity toggled (the pixel stage is the
-// last one; a record without a pixel stage, or a pixel program without a plain variant, has a twin
-// identity no module carries, which the replay sets aside without counting it as missing).
+// (renderDraw.cpp), so one recorded pipeline exists in two forms that differ only in the pixel
+// stage's module, identity ^ PlainModuleIdentitySalt. A list holds the form its recording sessions
+// saw. The twin of a replay record: the same stages with the last stage's identity toggled (the
+// pixel stage is the last one; a record without a pixel stage, or a pixel program without a plain
+// variant, has a twin identity no module carries, which the replay sets aside without counting it
+// as missing).
 struct ReplayRecordView {
-	std::span<const std::pair<uint64_t, uint64_t>> identities; // per stage: permutation identity, bindings hash
-	std::span<const uint32_t>                      words;      // snapshot words, signature length, signature
+	std::span<const std::pair<uint64_t, uint64_t>>
+	                          identities; // per stage: permutation identity, bindings hash
+	std::span<const uint32_t> words;      // snapshot words, signature length, signature
 };
 struct ReplayTwin {
 	size_t                                     source = 0; // index of the record it is the twin of
@@ -149,7 +151,8 @@ struct ReplayTwin {
 [[nodiscard]] std::vector<std::pair<uint64_t, uint64_t>>
 MipStatsTwinIdentities(std::span<const std::pair<uint64_t, uint64_t>> identities);
 // The twins the records do not hold themselves, each once, in record order.
-[[nodiscard]] std::vector<ReplayTwin> MissingMipStatsTwins(std::span<const ReplayRecordView> records);
+[[nodiscard]] std::vector<ReplayTwin>
+MissingMipStatsTwins(std::span<const ReplayRecordView> records);
 
 struct Shader {
 	CodeFile file      = CodeFile::Executable;

@@ -8477,7 +8477,8 @@ struct PipelineCache::JournalReplay {
 		JoinWorkers();
 		if (logged_exit.exchange(true)) return;
 		if (twins_queued != 0)
-			PipelineCacheLog("Pipeline replay: mip-statistics twins: {} queued, {} built, {} without a variant module "
+			PipelineCacheLog("Pipeline replay: mip-statistics twins: {} queued, {} built, {} "
+			                 "without a variant module "
 			                 "(KYTY_PIPELINE_LIST_TWINS)",
 			                 twins_queued, twins_built.load(), twins_absent.load());
 		PipelineCacheLog("Pipeline journal: {} recorded this run; replay built {} ({} from the pipeline list; {:.1f} ms), "
@@ -8629,7 +8630,8 @@ struct PipelineCache::JournalReplay {
 				(void)cache.m_graphics.device.getPipelineCacheData(cache.m_driver_cache, &cache_bytes, nullptr);
 			}
 			if (twins_queued != 0)
-				PipelineCacheLog("Pipeline replay: mip-statistics twins: {} queued, {} built, {} without a variant "
+				PipelineCacheLog("Pipeline replay: mip-statistics twins: {} queued, {} built, {} "
+				                 "without a variant "
 				                 "module (KYTY_PIPELINE_LIST_TWINS)",
 				                 twins_queued, twins_built.load(), twins_absent.load());
 			PipelineCacheLog("Pipeline journal: replay {} after {:.1f} s: {} built ({:.1f} ms; {} with another "
@@ -8860,7 +8862,8 @@ struct PipelineCache::JournalReplay {
 			}
 			if (module == nullptr) {
 				found = false;
-				if (!can_defer && !item.twin) NoteNotPublished(item, record.key, i, hashes[i], payload.identities);
+				if (!can_defer && !item.twin)
+					NoteNotPublished(item, record.key, i, hashes[i], payload.identities);
 				break;
 			}
 			modules.emplace_back(hashes[i], module);
@@ -9020,19 +9023,23 @@ struct PipelineCache::JournalReplay {
 	}
 
 	// One line per record the replay could not build because a stage's module is not published
-	// (the "N with modules not published" count names them; the first KYTY_PIPELINE_REPLAY_MISSING_LOG,
-	// default 64): the record's key (a list record: the list's producer key), the stage, its
-	// permutation identity and bindings, and why: no module with that identity, or one with other
-	// bindings. Gates and list tools match the key to the list's pipeline.
+	// (the "N with modules not published" count names them; the first
+	// KYTY_PIPELINE_REPLAY_MISSING_LOG, default 64): the record's key (a list record: the list's
+	// producer key), the stage, its permutation identity and bindings, and why: no module with that
+	// identity, or one with other bindings. Gates and list tools match the key to the list's
+	// pipeline.
 	void NoteNotPublished(const Item& item, uint64_t key, size_t stage, uint64_t hash,
 	                      const std::vector<std::pair<uint64_t, uint64_t>>& identities) {
 		static const uint64_t limit = EnvU64("KYTY_PIPELINE_REPLAY_MISSING_LOG", 64);
 		if (logged_not_published.fetch_add(1, std::memory_order_relaxed) >= limit) return;
-		const auto identity = stage < identities.size() ? identities[stage] : std::pair<uint64_t, uint64_t> {0, 0};
+		const auto identity =
+		    stage < identities.size() ? identities[stage] : std::pair<uint64_t, uint64_t> {0, 0};
 		const auto [present, bindings] = g_shader_modules.IdentityBindings(identity.first);
-		PipelineCacheLog("Pipeline replay: not published: {} record {:016x} stage {} identity {:016x} bindings {:016x}"
+		PipelineCacheLog("Pipeline replay: not published: {} record {:016x} stage {} identity "
+		                 "{:016x} bindings {:016x}"
 		                 " module {:016x}: {}",
-		                 item.from_list ? "list" : "journal", key, stage, identity.first, identity.second, hash,
+		                 item.from_list ? "list" : "journal", key, stage, identity.first,
+		                 identity.second, hash,
 		                 ReplayNotPublishedReason(identity.first, present, bindings));
 	}
 
@@ -9335,24 +9342,27 @@ void PipelineCache::InitializePipelineJournal() {
 			std::vector<PipelineList::ReplayRecordView> views;
 			views.reserve(usable);
 			for (size_t i = 0; i < usable; i++) {
-				if (!DecodeJournalPayload(replay.items[first + i].record.payload, payloads[i])) payloads[i] = {};
+				if (!DecodeJournalPayload(replay.items[first + i].record.payload, payloads[i]))
+					payloads[i] = {};
 				views.push_back({payloads[i].identities, payloads[i].words});
 			}
 			for (auto& twin: PipelineList::MissingMipStatsTwins(views)) {
 				const auto&         source = replay.items[first + twin.source];
 				JournalReplay::Item item;
 				item.record.key     = source.record.key ^ PlainModuleIdentitySalt;
-				item.record.payload = EncodePipelineJournalPayload({}, payloads[twin.source].words,
-				                                                   payloads[twin.source].snapshot_words, twin.identities);
-				item.rank           = source.rank;
-				item.list_levels    = source.list_levels;
-				item.from_list      = true;
-				item.stage_waves    = source.stage_waves;
-				item.twin           = true;
+				item.record.payload = EncodePipelineJournalPayload(
+				    {}, payloads[twin.source].words, payloads[twin.source].snapshot_words,
+				    twin.identities);
+				item.rank        = source.rank;
+				item.list_levels = source.list_levels;
+				item.from_list   = true;
+				item.stage_waves = source.stage_waves;
+				item.twin        = true;
 				replay.items.push_back(std::move(item));
 				replay.twins_queued++;
 			}
-			PipelineCacheLog("Pipeline list: {} mip-statistics twins queued for the replay (KYTY_PIPELINE_LIST_TWINS)",
+			PipelineCacheLog("Pipeline list: {} mip-statistics twins queued for the replay "
+			                 "(KYTY_PIPELINE_LIST_TWINS)",
 			                 replay.twins_queued);
 		}
 		replay.list_level_names = std::move(m_list->levels);
