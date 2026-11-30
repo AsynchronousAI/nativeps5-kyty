@@ -398,6 +398,46 @@ std::vector<uint8_t> EncodePipelineJournalPayload(const std::string& level, std:
 	return {bytes, bytes + out.size() * sizeof(uint32_t)};
 }
 
+namespace PipelineList {
+
+uint64_t ReplayRecordHash(std::span<const std::pair<uint64_t, uint64_t>> identities, std::span<const uint32_t> words) {
+	// Field by field (std::pair may be padded); the stage count separates the two parts.
+	std::vector<uint64_t> head;
+	head.reserve(1 + identities.size() * 2);
+	head.push_back(identities.size());
+	for (const auto& [identity, bindings]: identities) {
+		head.push_back(identity);
+		head.push_back(bindings);
+	}
+	const auto seed = XXH3_64bits(head.data(), head.size() * sizeof(uint64_t));
+	return XXH3_64bits_withSeed(words.data(), words.size_bytes(), seed);
+}
+
+std::vector<std::pair<uint64_t, uint64_t>>
+MipStatsTwinIdentities(std::span<const std::pair<uint64_t, uint64_t>> identities) {
+	std::vector<std::pair<uint64_t, uint64_t>> twin(identities.begin(), identities.end());
+	if (twin.empty() || twin.back().first == 0) return {};
+	twin.back().first ^= PlainModuleIdentitySalt;
+	if (twin.back().first == 0) return {}; // 0 means "no identity"
+	return twin;
+}
+
+std::vector<ReplayTwin> MissingMipStatsTwins(std::span<const ReplayRecordView> records) {
+	std::unordered_set<uint64_t> present;
+	present.reserve(records.size() * 2);
+	for (const auto& record: records) present.insert(ReplayRecordHash(record.identities, record.words));
+	std::vector<ReplayTwin> twins;
+	for (size_t i = 0; i < records.size(); i++) {
+		auto identities = MipStatsTwinIdentities(records[i].identities);
+		if (identities.empty()) continue;
+		if (!present.insert(ReplayRecordHash(identities, records[i].words)).second) continue;
+		twins.push_back({i, std::move(identities)});
+	}
+	return twins;
+}
+
+} // namespace PipelineList
+
 bool DecodePipelineJournalPayload(std::span<const uint8_t> bytes, PipelineJournalPayload& out) {
 	if (bytes.size() % 4 != 0 || bytes.size() < 12) return false;
 	std::vector<uint32_t> words(bytes.size() / 4);

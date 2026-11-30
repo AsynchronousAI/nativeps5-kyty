@@ -847,6 +847,49 @@ void TestRetarget() {
 	CHECK(resolved_again.sources[1].code == recording.sources[1].code);
 }
 
+// KYTY_PIPELINE_LIST_TWINS: the mip-statistics twin of each replay record, once, unless the records
+// hold it themselves (synthetic identities and words).
+void TestMipStatsTwins() {
+	using Ids = std::vector<std::pair<uint64_t, uint64_t>>;
+	const uint64_t              vs = 0x1111, ps_a = 0x2222, ps_b = 0x3333, ps_c = 0x4444;
+	const std::vector<uint32_t> state_1 = {1, 2, 3, 0, 4}, state_2 = {1, 2, 9, 0, 4};
+	const std::vector<Ids>      ids = {
+        {{vs, 0x51}, {ps_a ^ PlainModuleIdentitySalt, 0x52}}, // 0: plain only
+        {{vs, 0x51}, {ps_b ^ PlainModuleIdentitySalt, 0x52}}, // 1: plain ...
+        {{vs, 0x51}, {ps_b, 0x52}},                           // 2: ... and its instrumented form
+        {{vs, 0x51}, {ps_c, 0x52}},                           // 3: instrumented only
+        {{vs, 0x51}, {ps_a ^ PlainModuleIdentitySalt, 0x52}}, // 4: record 0 with another state
+        {{vs, 0x51}, {ps_a ^ PlainModuleIdentitySalt, 0x52}}, // 5: record 0 again (two list entries)
+        {},                                                   // 6: no stages
+        {{vs, 0x51}, {0, 0}},                                 // 7: a stage without an identity
+	};
+	std::vector<PipelineList::ReplayRecordView> records;
+	for (size_t i = 0; i < ids.size(); i++) records.push_back({ids[i], i == 4 ? state_2 : state_1});
+	const auto twins = PipelineList::MissingMipStatsTwins(records);
+	CHECK(twins.size() == 3);
+	if (twins.size() == 3) {
+		// Record 0 -> its instrumented form; the other stages and the bindings are unchanged.
+		CHECK(twins[0].source == 0 && twins[0].identities == Ids({{vs, 0x51}, {ps_a, 0x52}}));
+		// Records 1 and 2 are each other's twin: nothing added. Record 3 -> its plain form.
+		CHECK(twins[1].source == 3 && twins[1].identities == Ids({{vs, 0x51}, {ps_c ^ PlainModuleIdentitySalt, 0x52}}));
+		// The same stages with another state are another pipeline; the repeated record adds nothing.
+		CHECK(twins[2].source == 4 && twins[2].identities == Ids({{vs, 0x51}, {ps_a, 0x52}}));
+	}
+	// A twin's twin is the record itself.
+	CHECK(PipelineList::MipStatsTwinIdentities(PipelineList::MipStatsTwinIdentities(ids[0])) == ids[0]);
+	CHECK(PipelineList::MipStatsTwinIdentities(ids[6]).empty() && PipelineList::MipStatsTwinIdentities(ids[7]).empty());
+	// The record hash separates the identity, the bindings, the state and the stage split.
+	const auto h = PipelineList::ReplayRecordHash(ids[0], state_1);
+	CHECK(h == PipelineList::ReplayRecordHash(ids[5], state_1));
+	CHECK(h != PipelineList::ReplayRecordHash(ids[0], state_2));
+	CHECK(h != PipelineList::ReplayRecordHash(ids[1], state_1));
+	CHECK(h != PipelineList::ReplayRecordHash(Ids({{vs, 0x51}, {ps_a ^ PlainModuleIdentitySalt, 0x53}}), state_1));
+	// Records that already hold both forms of everything add no twin.
+	const std::vector<PipelineList::ReplayRecordView> both = {records[1], records[2]};
+	CHECK(PipelineList::MissingMipStatsTwins(both).empty());
+	CHECK(PipelineList::MissingMipStatsTwins({}).empty());
+}
+
 } // namespace
 
 int main() {
@@ -862,6 +905,7 @@ int main() {
 	TestReplayInput();
 	TestRewrite();
 	TestRetarget();
+	TestMipStatsTwins();
 	if (g_failed != 0) {
 		std::printf("PipelineListTests: %d check(s) failed\n", g_failed);
 		return 1;

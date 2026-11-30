@@ -8156,6 +8156,10 @@ struct PipelineCache::JournalReplay {
 		std::vector<uint16_t>   list_levels; // list records: indices into list_level_names
 		bool                    from_list = false;
 		std::vector<uint32_t> stage_waves; // list records: per stage, the guest wave size (0: none)
+		// KYTY_PIPELINE_LIST_TWINS: the mip-statistics twin of a list record (PipelineList::
+		// MissingMipStatsTwins). A twin whose pixel program has no such variant is set aside
+		// (twins_absent), not counted as "modules not published".
+		bool twin = false;
 	};
 
 	// The boot level, read once the game's file system is mounted (after the cache is created).
@@ -8466,6 +8470,10 @@ struct PipelineCache::JournalReplay {
 		if (cache.m_shader_precompiler != nullptr) cache.m_shader_precompiler->Stop();
 		JoinWorkers();
 		if (logged_exit.exchange(true)) return;
+		if (twins_queued != 0)
+			PipelineCacheLog("Pipeline replay: mip-statistics twins: {} queued, {} built, {} without a variant module "
+			                 "(KYTY_PIPELINE_LIST_TWINS)",
+			                 twins_queued, twins_built.load(), twins_absent.load());
 		PipelineCacheLog("Pipeline journal: {} recorded this run; replay built {} ({} from the pipeline list; {:.1f} ms), "
 		                 "skipped {} known to the driver cache, {} with modules not published, {} failed, {} beyond "
 		                 "the driver cache limit, {} not started; {} of {} pipelines created were not in the journal "
@@ -8614,6 +8622,10 @@ struct PipelineCache::JournalReplay {
 			if (cache.m_driver_cache != nullptr) {
 				(void)cache.m_graphics.device.getPipelineCacheData(cache.m_driver_cache, &cache_bytes, nullptr);
 			}
+			if (twins_queued != 0)
+				PipelineCacheLog("Pipeline replay: mip-statistics twins: {} queued, {} built, {} without a variant "
+				                 "module (KYTY_PIPELINE_LIST_TWINS)",
+				                 twins_queued, twins_built.load(), twins_absent.load());
 			PipelineCacheLog("Pipeline journal: replay {} after {:.1f} s: {} built ({:.1f} ms; {} with another "
 			                 "translator's modules, {} from the pipeline list), {} skipped as known, {} with modules "
 			                 "not published, {} failed, {} beyond the driver cache limit ({} of the boot level '{}' "
@@ -8842,7 +8854,7 @@ struct PipelineCache::JournalReplay {
 			}
 			if (module == nullptr) {
 				found = false;
-				if (!can_defer) NoteNotPublished(item, record.key, i, hashes[i], payload.identities);
+				if (!can_defer && !item.twin) NoteNotPublished(item, record.key, i, hashes[i], payload.identities);
 				break;
 			}
 			modules.emplace_back(hashes[i], module);
@@ -8855,6 +8867,12 @@ struct PipelineCache::JournalReplay {
 		if (!found && can_defer) {
 			unpin();
 			return false;
+		}
+		if (!found && item.twin) {
+			// No module carries the twin identity: the pixel program has one form only.
+			unpin();
+			twins_absent.fetch_add(1, std::memory_order_relaxed);
+			return true;
 		}
 		// A pipeline that samples bindless images ends its signature with one marker word and has
 		// the bindless table as set 1 (pipeline/shaders.cpp).
@@ -8945,6 +8963,7 @@ struct PipelineCache::JournalReplay {
 					g_compile_totals.journal_built.fetch_add(1, std::memory_order_relaxed);
 					built.fetch_add(1, std::memory_order_relaxed);
 					if (item.from_list) built_list.fetch_add(1, std::memory_order_relaxed);
+					if (item.twin) twins_built.fetch_add(1, std::memory_order_relaxed);
 					if (!delta_out_path.empty() && !was_known) {
 						std::scoped_lock lock(delta_mutex);
 						delta_keys.push_back(record.key);
@@ -9103,6 +9122,8 @@ struct PipelineCache::JournalReplay {
 	std::atomic<bool>            stop {false}, logged_exit {false}, stopped_once {false}, cache_full {false};
 	std::atomic<uint64_t> built {0}, built_list {0}, skipped_known {0}, missing {0}, failed {0}, mismatched {0},
 	    retargets {0}, skipped_full {0};
+	std::atomic<uint64_t> twins_built {0}, twins_absent {0}; // KYTY_PIPELINE_LIST_TWINS
+	uint64_t              twins_queued = 0;
 	const bool            retarget = EnvU64("KYTY_PIPELINE_JOURNAL_RETARGET", 1) != 0;
 	const bool            early        = EnvU64("KYTY_PIPELINE_JOURNAL_EARLY", 0) != 0;
 	const bool            early_rounds = EnvU64("KYTY_PIPELINE_JOURNAL_EARLY", 0) >= 2;
@@ -9298,6 +9319,37 @@ void PipelineCache::InitializePipelineJournal() {
 			item.stage_waves    = std::move(waves);
 			replay.items.push_back(std::move(item));
 			usable++;
+		}
+		// KYTY_PIPELINE_LIST_TWINS=1 (default off): each list pipeline is also built in its other
+		// mip-statistics form (the pixel stage's instrumented module instead of the plain one, or
+		// the reverse) unless the list holds that form itself. A draw picks the form from the
+		// images bound to it, so a list recorded with one form left the other to compile in play
+		// (ASTRO hoover_beach: 32 pipelines every launch, none of them ever journaled).
+		if (EnvU64("KYTY_PIPELINE_LIST_TWINS", 0) != 0) {
+			const size_t                                first = replay.items.size() - usable;
+			std::vector<JournalPayload>                 payloads(usable);
+			std::vector<PipelineList::ReplayRecordView> views;
+			views.reserve(usable);
+			for (size_t i = 0; i < usable; i++) {
+				if (!DecodeJournalPayload(replay.items[first + i].record.payload, payloads[i])) payloads[i] = {};
+				views.push_back({payloads[i].identities, payloads[i].words});
+			}
+			for (auto& twin: PipelineList::MissingMipStatsTwins(views)) {
+				const auto&         source = replay.items[first + twin.source];
+				JournalReplay::Item item;
+				item.record.key     = source.record.key ^ PlainModuleIdentitySalt;
+				item.record.payload = EncodePipelineJournalPayload({}, payloads[twin.source].words,
+				                                                   payloads[twin.source].snapshot_words, twin.identities);
+				item.rank           = source.rank;
+				item.list_levels    = source.list_levels;
+				item.from_list      = true;
+				item.stage_waves    = source.stage_waves;
+				item.twin           = true;
+				replay.items.push_back(std::move(item));
+				replay.twins_queued++;
+			}
+			PipelineCacheLog("Pipeline list: {} mip-statistics twins queued for the replay (KYTY_PIPELINE_LIST_TWINS)",
+			                 replay.twins_queued);
 		}
 		replay.list_level_names = std::move(m_list->levels);
 		m_list->pipelines       = {};
