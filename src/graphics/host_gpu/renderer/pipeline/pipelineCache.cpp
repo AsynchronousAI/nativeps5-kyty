@@ -643,6 +643,15 @@ public:
 		if (found == m_modules.end() || found->second.doomed) return {0, 0};
 		return {found->second.identity, found->second.bindings};
 	}
+	// Whether a live module is published for this permutation identity, and its bindings hash (the
+	// replay's not-published report: no module at all, or one with other bindings).
+	[[nodiscard]] std::pair<bool, uint64_t> IdentityBindings(uint64_t identity) const {
+		std::scoped_lock lock(m_mutex);
+		const auto       found = m_by_identity.find(identity);
+		if (found == m_by_identity.end()) return {false, 0};
+		const auto info = m_modules.find(found->second);
+		return {true, info != m_modules.end() ? info->second.bindings : 0};
+	}
 	// A live module published for this permutation identity with these bindings, pinned; null if none.
 	[[nodiscard]] vk::ShaderModule PinIdentity(uint64_t identity, uint64_t bindings) {
 		std::scoped_lock lock(m_mutex);
@@ -8833,6 +8842,7 @@ struct PipelineCache::JournalReplay {
 			}
 			if (module == nullptr) {
 				found = false;
+				if (!can_defer) NoteNotPublished(item, record.key, i, hashes[i], payload.identities);
 				break;
 			}
 			modules.emplace_back(hashes[i], module);
@@ -8984,6 +8994,25 @@ struct PipelineCache::JournalReplay {
 		return once_keys.insert(key).second;
 	}
 
+	// One line per record the replay could not build because a stage's module is not published
+	// (the "N with modules not published" count names them; the first KYTY_PIPELINE_REPLAY_MISSING_LOG,
+	// default 64): the record's key (a list record: the list's producer key), the stage, its
+	// permutation identity and bindings, and why: no module with that identity, or one with other
+	// bindings. Gates and list tools match the key to the list's pipeline.
+	void NoteNotPublished(const Item& item, uint64_t key, size_t stage, uint64_t hash,
+	                      const std::vector<std::pair<uint64_t, uint64_t>>& identities) {
+		static const uint64_t limit = EnvU64("KYTY_PIPELINE_REPLAY_MISSING_LOG", 64);
+		if (logged_not_published.fetch_add(1, std::memory_order_relaxed) >= limit) return;
+		const auto identity = stage < identities.size() ? identities[stage] : std::pair<uint64_t, uint64_t> {0, 0};
+		const auto [present, bindings] = g_shader_modules.IdentityBindings(identity.first);
+		PipelineCacheLog("Pipeline replay: not published: {} record {:016x} stage {} identity {:016x} bindings {:016x}"
+		                 " module {:016x}: {}",
+		                 item.from_list ? "list" : "journal", key, stage, identity.first, identity.second, hash,
+		                 identity.first == 0 ? "no identity"
+		                 : !present          ? "no module with this identity"
+		                                     : fmt::format("the module has bindings {:016x}", bindings));
+	}
+
 	void NoteReplayKey(uint64_t key) {
 		if (!track) return;
 		std::scoped_lock lock(keys_mutex);
@@ -9083,6 +9112,7 @@ struct PipelineCache::JournalReplay {
 	    tier1_deferred; // the tier-1 ones among them (under deferred_mutex): not settled until
 	                    // built or the final pass
 	std::atomic<uint64_t> created {0}, unpredicted {0}, logged_misses {0}, already_created {0};
+	std::atomic<uint64_t> logged_not_published {0};
 	std::mutex            game_keys_mutex; // KYTY_PIPELINE_ADOPT: content keys the game created
 	std::unordered_set<uint64_t> game_keys;
 	std::mutex                   keys_mutex;
