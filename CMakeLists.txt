@@ -1377,6 +1377,10 @@ target_include_directories(vram_budget_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(footprint_governor_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FootprintGovernorTests.cpp")
 target_include_directories(footprint_governor_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# nps5 side-host-readback: KYTY_SIDE_HOST_READBACK decision (renderer/cache/sideHostReadback.h), header only.
+add_executable(side_host_readback_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SideHostReadbackTests.cpp")
+target_include_directories(side_host_readback_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # Device-capability choices for AMD, Intel and older NVIDIA GPUs (graphics/host_gpu/deviceCompat.h).
 add_executable(device_compat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DeviceCompatTests.cpp")
 target_link_libraries(device_compat_tests Vulkan::Headers)
@@ -2014,6 +2018,7 @@ if(BUILD_TESTING)
 	add_test(NAME encode_offload COMMAND $<TARGET_FILE:encode_offload_tests>)
 	add_test(NAME emit_split COMMAND $<TARGET_FILE:emit_split_tests>)
 	add_test(NAME cp_sequencer COMMAND $<TARGET_FILE:cp_sequencer_tests>)
+	add_test(NAME side_host_readback COMMAND $<TARGET_FILE:side_host_readback_tests>)
 	add_test(NAME image_exact_lookup
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-exact-lookup-only)
 	add_test(NAME image_pressure_retirement

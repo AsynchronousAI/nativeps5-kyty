@@ -538,6 +538,33 @@ FaultHostReadbackStats& FaultHostReadback() {
 	return stats;
 }
 
+// nps5 side-host-readback: KYTY_SIDE_HOST_READBACK (live, default off; 1, 2, 3: sideHostReadback.h). The
+// command processor's reads of GPU-written buffer bytes on the side path (program lookups'
+// descriptor reads, vertex-input info, packet parsing, indirect args) are copied on the host from
+// the mapped device buffer when their writer completed (or, =2, after waiting for the writer's
+// tick only) instead of a side copy queued behind the whole GPU backlog. Host-only.
+Live::Switch g_side_host_readback("KYTY_SIDE_HOST_READBACK", [](const char* value) -> int64_t {
+	return static_cast<int64_t>(SideHostReadback::ParseMode(value));
+});
+struct SideHostReadbackStats {
+	std::atomic<uint64_t> reads {0};
+	std::atomic<uint64_t> eligible {0};
+	std::atomic<uint64_t> done {0};
+	std::atomic<uint64_t> bytes {0};
+	std::atomic<uint64_t> ranges {0};
+	std::atomic<uint64_t> done_ns {0};   // host copy time (without a writer wait)
+	std::atomic<uint64_t> waited {0};    // mode 2 copies that waited for their writer
+	std::atomic<uint64_t> waited_ns {0}; // time of those waits
+	std::atomic<uint64_t> waited_skipped_ticks {0}; // backlog ticks behind the writer (skipped)
+	std::atomic<uint64_t> refused[static_cast<size_t>(SideHostReadback::Refusal::Count)] {};
+	std::atomic<uint64_t> queued_ticks {0}; // sum of (newest writer - known GPU tick), refusal 5
+	std::atomic<uint64_t> other {0};        // no single owning buffer / unaligned window
+};
+SideHostReadbackStats& SideHostReadbackCounters() {
+	static SideHostReadbackStats stats;
+	return stats;
+}
+
 // KYTY_READ_FAULT_PUBLISHED (live, default off; =1 on, =verify): a guest thread's read fault on a
 // page whose bytes the GPU owns does not wait for the GPU. When the faulting instruction is a
 // plain load (common/guestLoad.h) of bytes within one page, no image owns the page, and a side or
@@ -856,6 +883,43 @@ void ReportFaultHostReadback() {
 	            refused5,
 	            refused5 != 0 ? static_cast<double>(ticks5) / static_cast<double>(refused5) : 0.0,
 	            take(hr.refused[6]));
+}
+
+// KYTY_SIDE_HOST_READBACK counters, own 10 s timer (printed on stdout like the other reports, so
+// a title run's log carries it).
+void ReportSideHostReadback() {
+	static std::atomic<uint64_t> report_ns {0};
+	const auto                   now  = ReadFaultDiag::NowNs();
+	auto                         last = report_ns.load(std::memory_order_relaxed);
+	if (last == 0) {
+		report_ns.compare_exchange_strong(last, now);
+		return;
+	}
+	if (now - last < 10'000'000'000ull || !report_ns.compare_exchange_strong(last, now)) {
+		return;
+	}
+	const auto take     = [](std::atomic<uint64_t>& counter) { return counter.exchange(0); };
+	auto&      st       = SideHostReadbackCounters();
+	const auto refused5 = take(st.refused[5]);
+	const auto ticks5   = take(st.queued_ticks);
+	const auto waited   = take(st.waited);
+	const auto skipped  = take(st.waited_skipped_ticks);
+	std::printf("Kyty side host readback 10s (mode %d): reads %" PRIu64 ", eligible %" PRIu64
+	            ", done %" PRIu64 " (%.1f KiB, %" PRIu64 " ranges, %.2f ms); waited writer %" PRIu64
+	            " (%.2f ms, %.1f ticks behind backlog avg); refused: unbounded %" PRIu64
+	            ", pending publication %" PRIu64 ", image %" PRIu64 ", no dirty %" PRIu64
+	            ", current recording %" PRIu64 ", queued writer %" PRIu64
+	            " (%.1f ticks ahead avg), map %" PRIu64 ", owner/window %" PRIu64 "\n",
+	            static_cast<int>(g_side_host_readback.Get()), take(st.reads), take(st.eligible),
+	            take(st.done), static_cast<double>(take(st.bytes)) / 1024.0, take(st.ranges),
+	            static_cast<double>(take(st.done_ns)) / 1e6, waited,
+	            static_cast<double>(take(st.waited_ns)) / 1e6,
+	            waited != 0 ? static_cast<double>(skipped) / static_cast<double>(waited) : 0.0,
+	            take(st.refused[0]), take(st.refused[1]), take(st.refused[2]), take(st.refused[3]),
+	            take(st.refused[4]), refused5,
+	            refused5 != 0 ? static_cast<double>(ticks5) / static_cast<double>(refused5) : 0.0,
+	            take(st.refused[6]), take(st.other));
+	std::fflush(stdout);
 }
 
 void ReportReadFaultPublished(uint32_t frame) {
@@ -3013,6 +3077,15 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 			record(std::nullopt);
 			return;
 		}
+		// KYTY_SIDE_HOST_READBACK: the bytes' writers completed (or, =2, the writer's tick was
+		// waited for): copied on the host, no side copy behind the GPU backlog.
+		if (TrySideHostReadback(vaddr, size)) {
+			trace.begin      = page_begin;
+			trace.size       = page_end - page_begin;
+			trace.downloaded = true;
+			record(std::nullopt);
+			return;
+		}
 		std::shared_ptr<SideReadback> issued;
 		const auto                    result = TryIssueSideReadback(vaddr, size, issued);
 		if (result == SideIssueResult::Issued) {
@@ -3446,83 +3519,33 @@ void BufferCache::ReadMemoryDrain(uint64_t vaddr, uint64_t size, bool is_write,
 	}
 	trace.begin = window_begin;
 	trace.size  = window_end - window_begin;
-	// nps5 faultcost: KYTY_FAULT_HOST_READBACK (see its definition).
+	// nps5 faultcost: KYTY_FAULT_HOST_READBACK (see its definition; =2 counts like
+	// KYTY_SIDE_HOST_READBACK=3).
 	if (const auto host_mode = g_fault_host_readback.Get(); is_write && host_mode != 0) {
+		using SideHostReadback::Action;
+		using SideHostReadback::Refusal;
 		auto& hr = FaultHostReadback();
 		ReportFaultHostReadback();
-		const auto start           = ReadFaultDiag::NowNs();
-		const auto bytes_in_window = window_end - window_begin;
+		const auto start = ReadFaultDiag::NowNs();
 		hr.attempts.fetch_add(1, std::memory_order_relaxed);
-		bool done = false;
-		do {
-			if (m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick)) {
-				hr.refused[0].fetch_add(1, std::memory_order_relaxed);
-				break;
+		const auto result = TryHostReadback(window_begin, window_end, buffer,
+		                                    host_mode == 1 ? SideHostReadback::Mode::Complete
+		                                                   : SideHostReadback::Mode::CountOnly);
+		if (result.refusal < Refusal::Count) {
+			hr.refused[static_cast<size_t>(result.refusal)].fetch_add(1, std::memory_order_relaxed);
+			if (result.refusal == Refusal::QueuedWriter) {
+				hr.queued_ticks.fetch_add(result.newest > result.known ? result.newest - result.known
+				                                                       : 0,
+				                          std::memory_order_relaxed);
 			}
-			if (HasPendingBackingPublication(window_begin, bytes_in_window) ||
-			    OverlapsPendingSideReadback(window_begin, window_end)) {
-				hr.refused[1].fetch_add(1, std::memory_order_relaxed);
-				break;
-			}
-			if (m_texture_cache.IsRegionGpuModified(window_begin, bytes_in_window)) {
-				hr.refused[2].fetch_add(1, std::memory_order_relaxed);
-				break;
-			}
-			std::vector<std::pair<uint64_t, uint64_t>> ranges; // (buffer offset, size)
-			uint64_t                                   newest = m_write_tick_floor;
-			uint64_t                                   bytes  = 0;
-			m_memory_tracker.ForEachDownloadRange<false>(
-			    window_begin, bytes_in_window, [&](uint64_t address, uint64_t size_in) noexcept {
-				    m_gpu_modified_ranges.ForEachInRange(
-				        address, size_in, [&](uint64_t start_in, uint64_t end_in) {
-					        ranges.emplace_back(start_in - buffer_begin, end_in - start_in);
-					        newest = std::max(newest,
-					                          m_write_ticks.MaxTick(start_in, end_in - start_in));
-					        bytes += end_in - start_in;
-				        });
-			    });
-			if (ranges.empty()) {
-				hr.refused[3].fetch_add(1, std::memory_order_relaxed);
-				break;
-			}
-			if (!m_scheduler.IsFree(newest)) {
-				if (newest >= m_scheduler.CurrentTick()) {
-					hr.refused[4].fetch_add(1, std::memory_order_relaxed);
-				} else {
-					hr.refused[5].fetch_add(1, std::memory_order_relaxed);
-					const auto known = m_scheduler.GetMasterSemaphore().KnownGpuTick();
-					hr.queued_ticks.fetch_add(newest > known ? newest - known : 0,
-					                          std::memory_order_relaxed);
-				}
-				break;
-			}
+		}
+		if (result.action != Action::SideReadback || result.refusal == Refusal::Map) {
 			hr.eligible.fetch_add(1, std::memory_order_relaxed);
-			if (host_mode != 1) {
-				break;
-			}
-			const bool copied = buffer.ReadHostRanges(
-			    ranges, [&](uint64_t offset, const uint8_t* data, uint64_t size_in) {
-				    Libs::LibKernel::Memory::WriteBacking(buffer_begin + offset, data, size_in);
-			    });
-			if (!copied) {
-				hr.refused[6].fetch_add(1, std::memory_order_relaxed);
-				break;
-			}
-			// The bytes are in the backing now: the GPU no longer owns them (as after a download's
-			// publication).
-			for (const auto& [offset, size_in]: ranges) {
-				CleanVerdict::Invalidate(buffer_begin + offset, size_in,
-				                         Coherence::Source::BufferDirtySubtract);
-				m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
-				m_gpu_modified_ranges.Subtract(buffer_begin + offset, size_in);
-			}
-			m_memory_tracker.UnmarkRegionAsGpuModified(window_begin, bytes_in_window);
+		}
+		if (result.copied) {
 			hr.done.fetch_add(1, std::memory_order_relaxed);
-			hr.bytes.fetch_add(bytes, std::memory_order_relaxed);
-			hr.ranges.fetch_add(ranges.size(), std::memory_order_relaxed);
-			done = true;
-		} while (false);
-		if (done) {
+			hr.bytes.fetch_add(result.bytes, std::memory_order_relaxed);
+			hr.ranges.fetch_add(result.ranges, std::memory_order_relaxed);
 			hr.done_ns.fetch_add(ReadFaultDiag::NowNs() - start, std::memory_order_relaxed);
 			trace.downloaded = true;
 			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
@@ -3572,6 +3595,166 @@ void BufferCache::ReadMemoryDrain(uint64_t vaddr, uint64_t size, bool is_write,
 	if (is_write) {
 		m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 	}
+}
+
+BufferCache::HostReadbackResult BufferCache::TryHostReadback(uint64_t window_begin,
+                                                             uint64_t window_end, Buffer& buffer,
+                                                             SideHostReadback::Mode mode) {
+	using SideHostReadback::Action;
+	using SideHostReadback::Refusal;
+	EXIT_IF(!GuestGpu::IsGpuThread());
+	HostReadbackResult result;
+	const auto         buffer_begin    = buffer.CpuAddress();
+	const auto         bytes_in_window = window_end - window_begin;
+	SideHostReadback::Inputs in;
+	in.mode = mode;
+	in.unbounded_pending =
+	    m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick);
+	in.pending_publication = !in.unbounded_pending &&
+	                         (HasPendingBackingPublication(window_begin, bytes_in_window) ||
+	                          OverlapsPendingSideReadback(window_begin, window_end));
+	in.gpu_image = !in.unbounded_pending && !in.pending_publication &&
+	               m_texture_cache.IsRegionGpuModified(window_begin, bytes_in_window);
+	std::vector<std::pair<uint64_t, uint64_t>> ranges; // (buffer offset, size)
+	uint64_t                                   newest = m_write_tick_floor;
+	uint64_t                                   bytes  = 0;
+	if (!in.unbounded_pending && !in.pending_publication && !in.gpu_image) {
+		m_memory_tracker.ForEachDownloadRange<false>(
+		    window_begin, bytes_in_window, [&](uint64_t address, uint64_t size_in) noexcept {
+			    m_gpu_modified_ranges.ForEachInRange(
+			        address, size_in, [&](uint64_t start_in, uint64_t end_in) {
+				        ranges.emplace_back(start_in - buffer_begin, end_in - start_in);
+				        newest = std::max(newest, m_write_ticks.MaxTick(start_in, end_in - start_in));
+				        bytes += end_in - start_in;
+			        });
+		    });
+	}
+	in.has_dirty         = !ranges.empty();
+	in.newest_write_tick = newest;
+	in.current_tick      = m_scheduler.CurrentTick();
+	if (in.has_dirty) {
+		(void)m_scheduler.IsFree(newest); // refreshes the known GPU tick when needed
+	}
+	in.known_done_tick = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+	const auto decision = SideHostReadback::Decide(in);
+	result.action       = decision.action;
+	result.refusal      = decision.refusal;
+	result.newest       = newest;
+	result.current      = in.current_tick;
+	result.known        = in.known_done_tick;
+	if (decision.action != Action::HostCopy && decision.action != Action::WaitWriterThenCopy) {
+		return result;
+	}
+	if (decision.action == Action::WaitWriterThenCopy) {
+		// The writer is submitted (newest < current): wait for its tick, not the backlog behind it.
+		const auto wait_start = ReadFaultDiag::NowNs();
+		{
+			Profiler::ScopedGpuWaitReason wait_reason(Profiler::FrameWait::GpuWaitSideCopy);
+			m_scheduler.GetMasterSemaphore().Wait(newest);
+		}
+		result.wait_ns = ReadFaultDiag::NowNs() - wait_start;
+		if (!m_scheduler.IsFree(newest)) {
+			result.action  = Action::SideReadback;
+			result.refusal = Refusal::QueuedWriter;
+			return result;
+		}
+	}
+	const bool copied =
+	    buffer.ReadHostRanges(ranges, [&](uint64_t offset, const uint8_t* data, uint64_t size_in) {
+		    Libs::LibKernel::Memory::WriteBacking(buffer_begin + offset, data, size_in);
+	    });
+	if (!copied) {
+		result.action  = Action::SideReadback;
+		result.refusal = Refusal::Map;
+		return result;
+	}
+	// The bytes are in the backing now: the GPU no longer owns them (as after a download's
+	// publication).
+	for (const auto& [offset, size_in]: ranges) {
+		CleanVerdict::Invalidate(buffer_begin + offset, size_in,
+		                         Coherence::Source::BufferDirtySubtract);
+		m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
+		m_gpu_modified_ranges.Subtract(buffer_begin + offset, size_in);
+	}
+	m_memory_tracker.UnmarkRegionAsGpuModified(window_begin, bytes_in_window);
+	result.copied = true;
+	result.bytes  = bytes;
+	result.ranges = ranges.size();
+	return result;
+}
+
+bool BufferCache::TrySideHostReadback(uint64_t vaddr, uint64_t size) {
+	using SideHostReadback::Action;
+	using SideHostReadback::Refusal;
+	const auto mode = static_cast<SideHostReadback::Mode>(g_side_host_readback.Get());
+	if (mode == SideHostReadback::Mode::Off || m_side == nullptr) {
+		return false;
+	}
+	EXIT_IF(!GuestGpu::IsGpuThread());
+	auto& st = SideHostReadbackCounters();
+	ReportSideHostReadback();
+	st.reads.fetch_add(1, std::memory_order_relaxed);
+	const auto start = ReadFaultDiag::NowNs();
+	// The window TryIssueSideReadback would copy (one owning buffer; KYTY_READBACK_SPAN windows
+	// over several buffers are not widened here), then the faulting pages alone.
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	if (owner == nullptr || !*owner || IsBufferInvalid(*owner)) {
+		st.other.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	auto& buffer = m_slot_buffers[*owner];
+	if (!buffer.IsInBounds(vaddr, size)) {
+		st.other.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	const auto buffer_begin = buffer.CpuAddress();
+	const auto buffer_end   = buffer_begin + buffer.Size();
+	const auto page_begin   = std::max(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), buffer_begin);
+	const auto page_end = std::min(Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE), buffer_end);
+	const auto live_window  = static_cast<uint64_t>(g_side_window_live.Get());
+	const auto window = live_window != 0 ? std::min(live_window, m_side->window) : m_side->window;
+	const auto aligned      = Common::AlignDown(vaddr, window);
+	const auto window_begin = std::max(aligned, buffer_begin);
+	const auto window_end   = std::min(aligned + window, buffer_end);
+	if (((page_begin | page_end | window_begin | window_end) % TRACKER_PAGE_SIZE) != 0) {
+		st.other.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	HostReadbackResult result;
+	result = TryHostReadback(window_begin, window_end, buffer, mode);
+	if (!result.copied && result.action == Action::SideReadback &&
+	    (window_begin != page_begin || window_end != page_end) &&
+	    (result.refusal == Refusal::Pending || result.refusal == Refusal::CurrentWriter ||
+	     result.refusal == Refusal::QueuedWriter || result.refusal == Refusal::Image)) {
+		// A window byte is not eligible (as for the side readback's own fallback): the pages.
+		result = TryHostReadback(page_begin, page_end, buffer, mode);
+	}
+	if (result.refusal < Refusal::Count) {
+		st.refused[static_cast<size_t>(result.refusal)].fetch_add(1, std::memory_order_relaxed);
+		if (result.refusal == Refusal::QueuedWriter) {
+			st.queued_ticks.fetch_add(result.newest > result.known ? result.newest - result.known : 0,
+			                          std::memory_order_relaxed);
+		}
+	}
+	if (result.action != Action::SideReadback || result.refusal == Refusal::Map ||
+	    result.copied) {
+		st.eligible.fetch_add(1, std::memory_order_relaxed);
+	}
+	if (!result.copied) {
+		return false;
+	}
+	st.done.fetch_add(1, std::memory_order_relaxed);
+	st.bytes.fetch_add(result.bytes, std::memory_order_relaxed);
+	st.ranges.fetch_add(result.ranges, std::memory_order_relaxed);
+	st.done_ns.fetch_add(ReadFaultDiag::NowNs() - start - result.wait_ns, std::memory_order_relaxed);
+	if (result.action == Action::WaitWriterThenCopy) {
+		st.waited.fetch_add(1, std::memory_order_relaxed);
+		st.waited_ns.fetch_add(result.wait_ns, std::memory_order_relaxed);
+		st.waited_skipped_ticks.fetch_add(
+		    SideHostReadback::BacklogTicksSkipped(result.newest, result.current),
+		    std::memory_order_relaxed);
+	}
+	return true;
 }
 
 bool BufferCache::TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemoryTrace& trace) {

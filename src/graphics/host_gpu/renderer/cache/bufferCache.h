@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+#include "graphics/host_gpu/renderer/cache/sideHostReadback.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/streamCopyMemo.h"
 #include "graphics/host_gpu/writeTickMap.h"
@@ -1106,6 +1107,31 @@ private:
 	// early-released range, in address order (GPU thread).
 	template <typename Emit>
 	void ForEachPublishedPart(uint64_t address, uint64_t size, Emit&& emit) const;
+
+	// nps5 side-host-readback: host readback of a window's GPU-written bytes (sideHostReadback.h), GPU
+	// thread. [window_begin, window_end) lies in `buffer`. Evaluates the guards (address-writing
+	// shader done, no pending publication / side readback, no GPU-written image), gathers the
+	// window's exact GPU-dirty ranges on GPU-owned tracker pages and their newest write tick, and
+	// decides by `mode`. On a copy (mode 1, or mode 2 after waiting for the writer's tick) the
+	// bytes are read from the mapped device buffer and published like a download's, the ranges
+	// leave the GPU-dirty set and the window's pages lose GPU ownership (copied = true).
+	struct HostReadbackResult {
+		SideHostReadback::Action  action  = SideHostReadback::Action::SideReadback;
+		SideHostReadback::Refusal refusal = SideHostReadback::Refusal::None;
+		bool                      copied  = false;
+		uint64_t                  bytes   = 0;
+		uint64_t                  ranges  = 0;
+		uint64_t                  newest  = 0; // newest write tick of the window's dirty bytes
+		uint64_t                  current = 0; // current tick at the decision
+		uint64_t                  known   = 0; // known GPU tick at the decision
+		uint64_t                  wait_ns = 0; // mode 2: time waited for the writer
+	};
+	[[nodiscard]] HostReadbackResult TryHostReadback(uint64_t window_begin, uint64_t window_end,
+	                                                 Buffer& buffer, SideHostReadback::Mode mode);
+	// KYTY_SIDE_HOST_READBACK (sideHostReadback.h), GPU thread, side path of a read: the side
+	// readback's window (or, failing it, the faulting pages) of the owning buffer read on the
+	// host. true: the read is satisfied, no side readback needed.
+	[[nodiscard]] bool TrySideHostReadback(uint64_t vaddr, uint64_t size);
 
 	// Side readbacks. Issue runs on the GPU thread; completion on any thread.
 	struct SideReadback;
