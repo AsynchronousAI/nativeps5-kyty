@@ -198,8 +198,8 @@ public:
 
 	// Null, with nothing left pinned, when `pin` refuses one of `modules`.
 	template <class Pin>
-	[[nodiscard]] static std::shared_ptr<FastFirstStagePins> TryPinAll(std::span<const Module> modules,
-	                                                                     Pin&& pin, UnpinFn unpin) {
+	[[nodiscard]] static std::shared_ptr<FastFirstStagePins>
+	TryPinAll(std::span<const Module> modules, Pin&& pin, UnpinFn unpin) {
 		std::shared_ptr<FastFirstStagePins> pins(new FastFirstStagePins(std::move(unpin)));
 		pins->m_pinned.reserve(modules.size());
 		for (const auto& module: modules) {
@@ -211,7 +211,8 @@ public:
 	FastFirstStagePins(const FastFirstStagePins&)            = delete;
 	FastFirstStagePins& operator=(const FastFirstStagePins&) = delete;
 	~FastFirstStagePins() {
-		for (const auto& module: m_pinned) m_unpin(module);
+		for (const auto& module: m_pinned)
+			m_unpin(module);
 	}
 	[[nodiscard]] size_t Count() const { return m_pinned.size(); }
 

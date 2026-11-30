@@ -6727,7 +6727,8 @@ struct PipelineCache::FastFirstState {
 	[[nodiscard]] std::shared_ptr<FastFirstStagePins<vk::ShaderModule>>
 	PinStageModules(const vk::GraphicsPipelineCreateInfo& info) const {
 		std::vector<vk::ShaderModule> modules(info.stageCount);
-		for (uint32_t i = 0; i < info.stageCount; i++) modules[i] = info.pStages[i].module;
+		for (uint32_t i = 0; i < info.stageCount; i++)
+			modules[i] = info.pStages[i].module;
 		return FastFirstStagePins<vk::ShaderModule>::TryPinAll(
 		    modules, [](vk::ShaderModule module) { return g_shader_modules.PinModule(module); },
 		    [device = cache.m_graphics.device](vk::ShaderModule module) {
