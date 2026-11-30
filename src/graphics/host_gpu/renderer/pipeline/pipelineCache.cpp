@@ -5741,6 +5741,11 @@ struct PipelineCache::ProgramCache {
 		                      ShaderRecompiler::IR::ThreadEvaluationScratch(), scratch, prep,
 		                      attempt, true, false, true);
 		if (!scratch.published_new) {
+			// Another thread published this very permutation while this one was on its way (two
+			// list entries that derive one key, or the command processor's own compile): it is
+			// there, like the entry FindPermutation finds above. Counted as present, not skipped
+			// (ASTRO: 6 to 12 of 1620 per prepare, by the race, failed "requested == built").
+			if (published != nullptr) return Outcome::Present;
 			g_replay_skips.Note(ReplaySkipReason::NotPublished, source.hash);
 			return Outcome::Skipped;
 		}
