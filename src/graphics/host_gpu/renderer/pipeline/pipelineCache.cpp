@@ -10789,6 +10789,25 @@ struct PipelineCache::DriverCacheSaver {
 			term_hook       = sigaction(SIGTERM, &action, &g_term_previous) == 0;
 		}
 #endif
+#ifndef _WIN32
+		// KYTY_PROGRAM_CACHE_SAVE_ON_EXIT: the SIGTERM program flush on its own thread. The saver
+		// thread sees the signal only between saves, and a periodic driver save runs 5-40 s on GTA,
+		// past the runner's SIGKILL (5 s after the SIGTERM): the program cache would be lost too.
+		if (term_hook && ExitProgramFlush::Enabled()) {
+			term_programs = std::jthread([this](std::stop_token stop) {
+				Profiler::SetThreadName("ProgramTermFlush");
+				const auto outcome = ExitProgramFlush::WatchTerm(
+				    stop, term_once, [] { return g_term_requested != 0; },
+				    [this] { return cache.m_program_disk.get(); }, true,
+				    std::chrono::milliseconds(50));
+				if (outcome && outcome->ran_here) {
+					PipelineCacheLog("Program cache: SIGTERM flush {} (term watcher)",
+					                 ExitProgramFlush::Name(outcome->result));
+				}
+			});
+		}
+#endif
+		// Started after term_hook is final (the saver thread clears it when it passes SIGTERM on).
 		thread = std::jthread([this](std::stop_token stop) { Run(stop); });
 	}
 	~DriverCacheSaver() { Stop(); }
@@ -10802,6 +10821,9 @@ struct PipelineCache::DriverCacheSaver {
 			thread.join();
 		}
 	}
+
+	// Asks the saver thread for a save now, without waiting (RequestCloseSave waits).
+	void BeginCloseSave() { close_requested.store(true, std::memory_order_release); }
 
 	// Asks the saver thread for a save now and waits for it (at most ~3 s).
 	void RequestCloseSave() {
@@ -10938,9 +10960,14 @@ struct PipelineCache::DriverCacheSaver {
 				urgent_qos();
 				// KYTY_PROGRAM_CACHE_SAVE_ON_EXIT (exitProgramFlush.h): the program cache first; it
 				// is small next to the driver cache, so it is on disk before a following SIGKILL.
-				const auto programs = ExitProgramFlush::Run(cache.m_program_disk.get(),
-				                                            ExitProgramFlush::Enabled());
-				PipelineCacheLog("Program cache: SIGTERM flush {}", ExitProgramFlush::Name(programs));
+				// Once: if the term watcher got there first this waits for its flush (the signal is
+				// passed on below only after the program cache is on disk).
+				const auto programs = term_once.Run(cache.m_program_disk.get(),
+				                                    ExitProgramFlush::Enabled());
+				if (programs.ran_here) {
+					PipelineCacheLog("Program cache: SIGTERM flush {}",
+					                 ExitProgramFlush::Name(programs.result));
+				}
 				if (pending != 0 && !oversized) {
 					const auto covered = created.load(std::memory_order_acquire);
 					if (const auto written = cache.WriteDriverCache(true);
@@ -10999,6 +11026,8 @@ struct PipelineCache::DriverCacheSaver {
 	mutable bool     load_hold_logged = false;
 	// While a save runs vkGetPipelineCacheData; pipelines created meanwhile are counted as overlaps.
 	std::atomic<bool> serializing {false};
+	ExitProgramFlush::Once term_once; // the SIGTERM program flush (watcher or saver, once)
+	std::jthread           term_programs; // KYTY_PROGRAM_CACHE_SAVE_ON_EXIT term watcher
 	std::jthread      thread; // Last: stopped before the members it uses are destroyed.
 };
 
@@ -11176,6 +11205,10 @@ void PipelineCache::SaveForClose() {
 	// The last-scene memory as Save() keeps it (the host ends the process without Save(); with a
 	// warm cache no new journal record would have written the scene this session ended in).
 	if (m_journal_replay != nullptr) m_journal_replay->NoteScene();
+	// The driver save starts on the saver thread now, beside the program flush below (the flush took
+	// 0.5-4 s on GTA's 800 MB program file: run first and alone it pushed the driver save that much
+	// closer to the host's exit). RequestCloseSave below waits for it as before.
+	if (m_saver != nullptr) m_saver->BeginCloseSave();
 	// KYTY_PROGRAM_CACHE_SAVE_ON_EXIT (exitProgramFlush.h): window close and Cmd+Q end here, and
 	// the host ends the process without Save(): write the program cache's pending records now.
 	{

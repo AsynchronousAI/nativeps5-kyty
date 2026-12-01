@@ -19,9 +19,16 @@
 // ProgramDiskCache without the renderer. Not in the codegen-version set (the program cache key
 // does not change with this file).
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <mutex>
+#include <optional>
+#include <stop_token>
 
 namespace Libs::Graphics::ExitProgramFlush {
 
@@ -58,6 +65,64 @@ template <typename Cache>
 	if (!enabled) return Result::Off;
 	if (cache == nullptr) return Result::NoCache;
 	return cache->Flush() ? Result::Flushed : Result::Failed;
+}
+
+// The SIGTERM flush runs once, from whichever thread gets there first: the term watcher (its own
+// thread, so a periodic driver-cache save that is still running, 5-40 s on GTA, does not hold the
+// program flush back past the runner's SIGKILL 5 s later) or the driver saver's SIGTERM path
+// (which must not pass the signal on before the program flush is done). A later caller waits for
+// the first one's result and does not flush again.
+class Once {
+public:
+	struct Outcome {
+		Result result;
+		bool   ran_here; // false: another thread ran it (this call waited for it)
+	};
+	template <typename Cache>
+	[[nodiscard]] Outcome Run(Cache* cache, bool enabled) {
+		uint32_t expected = 0;
+		if (m_state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel)) {
+			const auto result = ExitProgramFlush::Run(cache, enabled);
+			{
+				std::scoped_lock lock(m_mutex);
+				m_result = result;
+				m_state.store(2u, std::memory_order_release);
+			}
+			m_done.notify_all();
+			return {result, true};
+		}
+		std::unique_lock lock(m_mutex);
+		m_done.wait(lock, [this] { return m_state.load(std::memory_order_acquire) == 2u; });
+		return {m_result, false};
+	}
+	[[nodiscard]] bool Started() const { return m_state.load(std::memory_order_acquire) != 0u; }
+	[[nodiscard]] bool Done() const { return m_state.load(std::memory_order_acquire) == 2u; }
+
+private:
+	std::atomic<uint32_t>   m_state {0}; // 0 not started, 1 running, 2 done
+	std::mutex              m_mutex;
+	std::condition_variable m_done;
+	Result                  m_result = Result::Off;
+};
+
+// The term watcher's loop: polls `requested()` every `poll` until it is true (then runs the flush
+// through `once` and returns its outcome) or `stop` is requested (returns nullopt). Signal-safe:
+// the SIGTERM handler only sets the flag `requested()` reads; the flush runs on this thread.
+template <typename Requested, typename GetCache>
+[[nodiscard]] std::optional<Once::Outcome> WatchTerm(const std::stop_token& stop, Once& once,
+                                                     Requested requested, GetCache get_cache,
+                                                     bool enabled, std::chrono::milliseconds poll) {
+	std::mutex                  mutex;
+	std::condition_variable_any wake;
+	std::unique_lock            lock(mutex);
+	while (!stop.stop_requested()) {
+		if (requested()) {
+			lock.unlock();
+			return once.Run(get_cache(), enabled);
+		}
+		wake.wait_for(lock, stop, poll, [] { return false; });
+	}
+	return std::nullopt;
 }
 
 } // namespace Libs::Graphics::ExitProgramFlush
