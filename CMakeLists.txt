@@ -1413,6 +1413,21 @@ add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
 target_link_libraries(memory_tracker_tests fmt::fmt common)
 target_include_directories(memory_tracker_tests PRIVATE ${inc_headers})
 
+# KYTY_UNMAP_HOT_DROP: hot pages of a guest unmap (unmapHotDrop.h; a SettleHotPages SIGBUS on
+# unmapped pages as a regression test). CPU-only, runs on 16 KiB-page hosts.
+add_executable(unmap_hot_drop_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/UnmapHotDropTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/memoryTracker.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/faultCost.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/watchRange.cpp"
+)
+target_link_libraries(unmap_hot_drop_tests fmt::fmt common)
+target_include_directories(unmap_hot_drop_tests PRIVATE ${inc_headers})
+if(NOT WIN32)
+	target_link_libraries(unmap_hot_drop_tests Threads::Threads)
+endif()
+
 # KYTY_BDA_REACH: the reach of device-address reads and the spans the renderer synchronizes.
 add_executable(bda_reach_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/BdaReachTests.cpp"
@@ -2019,6 +2034,7 @@ if(BUILD_TESTING)
 	add_test(NAME emit_split COMMAND $<TARGET_FILE:emit_split_tests>)
 	add_test(NAME cp_sequencer COMMAND $<TARGET_FILE:cp_sequencer_tests>)
 	add_test(NAME side_host_readback COMMAND $<TARGET_FILE:side_host_readback_tests>)
+	add_test(NAME unmap_hot_drop COMMAND $<TARGET_FILE:unmap_hot_drop_tests>)
 	add_test(NAME image_exact_lookup
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-exact-lookup-only)
 	add_test(NAME image_pressure_retirement

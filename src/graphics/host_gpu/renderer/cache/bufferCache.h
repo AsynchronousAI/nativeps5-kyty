@@ -507,6 +507,10 @@ public:
 	// Invalidate retained results before commands whose writes cannot be bounded to one buffer.
 	// Also disables side readbacks until the current recording is submitted.
 	void InvalidateContentRevisions();
+	// KYTY_UNMAP_HOT_DROP=1 (default off; unmapHotDrop.h): the guest unmaps the range. Its hot pages
+	// return to normal tracking and their shadows are forgotten, so no later settle or hot-page
+	// collection reads pages that no longer exist. Returns the hot pages dropped. GPU thread.
+	uint64_t DropHotPagesForUnmap(uint64_t vaddr, uint64_t size);
 	// Image content serial (Image::NextContentSerial) taken when the latest unbounded writer was
 	// bound: an image whose ContentSerial is larger was written after it.
 	[[nodiscard]] uint64_t UnboundedWriteSerial() const noexcept { return m_unbounded_write_serial; }

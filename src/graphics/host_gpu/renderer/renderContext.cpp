@@ -800,6 +800,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			}
 		}
 		m_buffer_cache.DropLivePages(vaddr, size); // KYTY_BDA_LIVE_PAGES (I-L2)
+		(void)m_buffer_cache.DropHotPagesForUnmap(vaddr, size); // KYTY_UNMAP_HOT_DROP
 		m_buffer_cache.InvalidateMemory(vaddr, size);
 		m_texture_cache.UnmapMemory(vaddr, size);
 		m_bindless_table.UnwatchRange(vaddr, size);

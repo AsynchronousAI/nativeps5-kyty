@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/unmapHotDrop.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -2472,6 +2473,38 @@ void BufferCache::EraseHotShadows(uint64_t vaddr, uint64_t size) {
 	while (it != m_hot_shadows.end() && it->first < vaddr + size) {
 		it = m_hot_shadows.erase(it);
 	}
+}
+
+// KYTY_UNMAP_HOT_DROP (unmapHotDrop.h): the guest unmaps [vaddr, vaddr + size). GPU thread, while
+// the pages still exist.
+uint64_t BufferCache::DropHotPagesForUnmap(uint64_t vaddr, uint64_t size) {
+	static const bool enabled = UnmapHotDrop::ParseEnabled(std::getenv("KYTY_UNMAP_HOT_DROP"));
+	if (!enabled || (m_memory_tracker.HotPageCount() == 0 && m_hot_shadows.empty())) {
+		return 0;
+	}
+	const auto span = UnmapHotDrop::PageSpan(vaddr, size, TRACKER_PAGE_SIZE);
+	if (span.Empty()) {
+		return 0;
+	}
+	const auto before = m_memory_tracker.HotPageCount();
+	m_memory_tracker.DemoteHotPages(span.first, span.Bytes());
+	EraseHotShadows(span.first, span.Bytes());
+	const auto after   = m_memory_tracker.HotPageCount();
+	const auto dropped = before > after ? static_cast<uint64_t>(before - after) : 0;
+	if (dropped != 0) {
+		static std::atomic<uint64_t> events {0};
+		static std::atomic<uint64_t> pages {0};
+		const auto                   n     = events.fetch_add(1, std::memory_order_relaxed) + 1;
+		const auto                   total = pages.fetch_add(dropped, std::memory_order_relaxed) + dropped;
+		if (n <= 4 || (n & (n - 1)) == 0) {
+			std::fprintf(stderr,
+			             "Unmap hot drop: 0x%016" PRIx64 "+0x%" PRIx64 ": %" PRIu64
+			             " hot page(s) returned to normal tracking (%" PRIu64 " unmaps, %" PRIu64
+			             " pages so far; KYTY_UNMAP_HOT_DROP)\n",
+			             vaddr, size, dropped, n, total);
+		}
+	}
+	return dropped;
 }
 
 void BufferCache::SettleHotPages(uint64_t vaddr, uint64_t size) {
