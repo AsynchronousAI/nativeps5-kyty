@@ -33,6 +33,7 @@
 // The temporal evaluation follows NXNative's DLSS-on-MetalFX path (github.com/seedds/nxnative,
 // MIT).
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/metalfxLogic.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -46,31 +47,29 @@ struct GraphicContext;
 
 namespace Libs::Graphics::MetalFx {
 
-enum class Mode : uint8_t { Off = 0, Spatial = 1, Temporal = 2 };
-
 [[nodiscard]] bool Requested();
-[[nodiscard]] Mode GetUpscaleMode();
-void               SetUpscaleMode(Mode mode);
-[[nodiscard]] bool FrameGenEnabled();
-void               SetFrameGenEnabled(bool enabled);
-[[nodiscard]] bool FrameGenPacingEnabled();
-void               ResetHistory();
+[[nodiscard]] Mode   GetUpscaleMode();
+void                 SetUpscaleMode(Mode mode);
+[[nodiscard]] bool   FrameGenEnabled();
+void                 SetFrameGenEnabled(bool enabled);
+[[nodiscard]] bool   FrameGenPacingEnabled();
+void                 ResetHistory();
 [[nodiscard]] double FrameGenShownRatio();
 void                 RecordFrameGenShown(bool interpolated);
 void                 NoteCamera(const PreparedBindings& stage);
 
 struct FgSnapshot {
-	uint32_t slot = ~0u;
-	uint32_t in_w = 0, in_h = 0;
-	float    mv_scale[2] {1.0f, 1.0f};
-	float    jitter[2] {0.0f, 0.0f};
-	float    near_plane     = 0.1f;
-	float    far_plane      = 1000.0f;
-	float    fov_deg        = 60.0f;
-	float    aspect         = 16.0f / 9.0f;
-	bool     depth_reversed = true;
-	bool     cut            = false;
-	bool     has_matrices   = false;
+	uint32_t              slot = ~0u;
+	uint32_t              in_w = 0, in_h = 0;
+	float                 mv_scale[2] {1.0f, 1.0f};
+	float                 jitter[2] {0.0f, 0.0f};
+	float                 near_plane     = 0.1f;
+	float                 far_plane      = 1000.0f;
+	float                 fov_deg        = 60.0f;
+	float                 aspect         = 16.0f / 9.0f;
+	bool                  depth_reversed = true;
+	bool                  cut            = false;
+	bool                  has_matrices   = false;
 	std::array<float, 16> world_to_view {};
 	std::array<float, 16> view_to_clip {};
 	VulkanImage*          motion = nullptr;

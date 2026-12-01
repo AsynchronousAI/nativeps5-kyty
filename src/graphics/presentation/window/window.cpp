@@ -233,6 +233,18 @@ static void ToggleDesktopFullscreen() {
 	}
 }
 
+#if defined(__APPLE__)
+// The host application exports nps5_framerate_hotkey (NPS5_FRAMERATE_HOTKEY, live frame-rate floor
+// cycle); without it (a host without that module) the key does nothing.
+static void CallHostFramerateHotkey() {
+	static const auto hotkey =
+	    reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "nps5_framerate_hotkey"));
+	if (hotkey != nullptr) {
+		hotkey();
+	}
+}
+#endif
+
 static void GameEventKeyboard(const EventKeyboard& key) {
 	static SDL_Keycode fullscreen_key = SDLK_UNKNOWN;
 
@@ -613,6 +625,17 @@ void WindowContext::ProcessEvent(double time_s) {
 				if ((event->key.mod & SDL_KMOD_GUI) != 0 && (event->key.mod & SDL_KMOD_CTRL) != 0) {
 					if (pressed) {
 						ToggleDesktopFullscreen();
+					}
+					return;
+				}
+				// Cmd+Shift+F: the host's live frame-rate floor cycle (NPS5_FRAMERATE_HOTKEY). When
+				// Kyty owns the window the host's own key pump stands aside, so the key is passed
+				// on from here.
+				if ((event->key.mod & SDL_KMOD_GUI) != 0 &&
+				    (event->key.mod & SDL_KMOD_SHIFT) != 0 &&
+				    (event->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT)) == 0) {
+					if (pressed && !event->key.repeat) {
+						CallHostFramerateHotkey();
 					}
 					return;
 				}

@@ -2,12 +2,14 @@
 
 #include "graphics/host_gpu/renderer/metalfx.h"
 #include "graphics/presentation/performanceOverlay.h"
+#include "graphics/presentation/window/macosMenuConfig.h"
 
 #include <SDL3/SDL.h>
 
 #if defined(__APPLE__)
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <string>
@@ -19,39 +21,39 @@ namespace Libs::Graphics {
 
 namespace {
 
-using IdFn      = void* (*)(void*, SEL);
-using IdIdFn    = void* (*)(void*, SEL, void*);
-using IdStrFn   = void* (*)(void*, SEL, const char*);
-using IdInitFn  = void* (*)(void*, SEL, void*, SEL, void*);
-using VoidIdFn  = void (*)(void*, SEL, void*);
-using VoidBoolFn = void (*)(void*, SEL, signed char);
-using VoidLongFn = void (*)(void*, SEL, long);
+using IdFn        = void* (*)(void*, SEL);
+using IdIdFn      = void* (*)(void*, SEL, void*);
+using IdStrFn     = void* (*)(void*, SEL, const char*);
+using IdInitFn    = void* (*)(void*, SEL, void*, SEL, void*);
+using VoidIdFn    = void (*)(void*, SEL, void*);
+using VoidBoolFn  = void (*)(void*, SEL, signed char);
+using VoidLongFn  = void (*)(void*, SEL, long);
 using VoidUlongFn = void (*)(void*, SEL, unsigned long);
-using LongFn    = long (*)(void*, SEL);
+using LongFn      = long (*)(void*, SEL);
 
 constexpr unsigned long kCmdMask  = 1ul << 20u; // NSEventModifierFlagCommand
 constexpr unsigned long kCtrlMask = 1ul << 18u; // NSEventModifierFlagControl
 
 enum MenuTag : long {
-	kQuit        = 1,
-	kFullscreen  = 3,
-	kOverlay     = 4,
-	kScaleOff    = 10,
-	kScaleSpat   = 11,
-	kScaleTemp   = 12,
-	kFgOff       = 20,
-	kFgOn        = 21,
-	kResetFx     = 30,
+	kQuit       = 1,
+	kFullscreen = 3,
+	kOverlay    = 4,
+	kScaleOff   = 10,
+	kScaleSpat  = 11,
+	kScaleTemp  = 12,
+	kFgOff      = 20,
+	kFgOn       = 21,
+	kResetFx    = 30,
 };
 
 struct MenuItems {
-	SDL_Window* window      = nullptr;
-	void*       target      = nullptr;
-	void*       scale_off   = nullptr;
-	void*       scale_spat  = nullptr;
-	void*       scale_temp  = nullptr;
-	void*       fg_off      = nullptr;
-	void*       fg_on       = nullptr;
+	SDL_Window* window     = nullptr;
+	void*       target     = nullptr;
+	void*       scale_off  = nullptr;
+	void*       scale_spat = nullptr;
+	void*       scale_temp = nullptr;
+	void*       fg_off     = nullptr;
+	void*       fg_on      = nullptr;
 };
 
 MenuItems& State() {
@@ -64,8 +66,8 @@ void* NsString(const char* text) {
 	if (cls == nullptr) {
 		return nullptr;
 	}
-	return reinterpret_cast<IdStrFn>(objc_msgSend)(
-	    cls, sel_registerName("stringWithUTF8String:"), text != nullptr ? text : "");
+	return reinterpret_cast<IdStrFn>(objc_msgSend)(cls, sel_registerName("stringWithUTF8String:"),
+	                                               text != nullptr ? text : "");
 }
 
 void* NewObj(const char* class_name) {
@@ -83,8 +85,8 @@ void* AddItem(void* menu, const char* title, const char* key, unsigned long mods
 	void* cls  = objc_getClass("NSMenuItem");
 	void* item = reinterpret_cast<IdFn>(objc_msgSend)(cls, sel_registerName("alloc"));
 	item       = reinterpret_cast<IdInitFn>(objc_msgSend)(
-        item, sel_registerName("initWithTitle:action:keyEquivalent:"), NsString(title),
-        enabled ? sel_registerName("kytyMenuAction:") : nullptr, NsString(key));
+	    item, sel_registerName("initWithTitle:action:keyEquivalent:"), NsString(title),
+	    enabled ? sel_registerName("kytyMenuAction:") : nullptr, NsString(key));
 	if (item == nullptr) {
 		return nullptr;
 	}
@@ -117,32 +119,33 @@ void SetChecked(void* item, bool checked) {
 	}
 }
 
+const char* EnvLookup(const char* name) {
+	return std::getenv(name);
+}
+
 void SaveInteractiveMenuConfig() {
-	if (const char* title_run = std::getenv("NPS5_TITLE_RUN");
-	    title_run != nullptr && title_run[0] == '1') {
+	if (!MenuConfig::SavedConfigAllowed(EnvLookup)) {
 		return;
 	}
-	const char* data_dir = std::getenv("PS4RECOMP_DATA_DIR");
-	if (data_dir == nullptr || data_dir[0] == '\0') {
-		return;
-	}
-	const std::string dir  = std::string(data_dir) + "/settings";
-	void*             fm   = reinterpret_cast<IdFn>(objc_msgSend)(
-        objc_getClass("NSFileManager"), sel_registerName("defaultManager"));
+	const char*       data_dir = std::getenv("PS4RECOMP_DATA_DIR");
+	const std::string dir      = std::string(data_dir) + "/settings";
+	void*             fm = reinterpret_cast<IdFn>(objc_msgSend)(objc_getClass("NSFileManager"),
+	                                                            sel_registerName("defaultManager"));
 	if (fm != nullptr) {
 		using MkdirFn = signed char (*)(void*, SEL, void*, signed char, void*, void**);
 		reinterpret_cast<MkdirFn>(objc_msgSend)(
-		    fm, sel_registerName("createDirectoryAtPath:withIntermediateDirectories:attributes:error:"),
+		    fm,
+		    sel_registerName("createDirectoryAtPath:withIntermediateDirectories:attributes:error:"),
 		    NsString(dir.c_str()), 1, nullptr, nullptr);
 	}
 	const std::string path = dir + "/metalfx_menu.cfg";
 	if (std::FILE* f = std::fopen(path.c_str(), "w"); f != nullptr) {
 		const auto mode = MetalFx::GetUpscaleMode();
-		const char* mode_name = mode == MetalFx::Mode::Temporal ? "temporal"
-		                        : mode == MetalFx::Mode::Spatial ? "spatial"
-		                                                         : "off";
-		std::fprintf(f, "upscale=%s\nframegen=%d\n", mode_name,
-		             MetalFx::FrameGenEnabled() ? 1 : 0);
+		const auto up   = mode == MetalFx::Mode::Temporal  ? MenuConfig::Upscale::Temporal
+		                  : mode == MetalFx::Mode::Spatial ? MenuConfig::Upscale::Spatial
+		                                                   : MenuConfig::Upscale::Off;
+		const auto text = MenuConfig::FormatSaved(up, MetalFx::FrameGenEnabled());
+		std::fputs(text.c_str(), f);
 		std::fclose(f);
 	}
 }
@@ -166,9 +169,7 @@ void HandleMenuAction(id /*self*/, SEL /*_cmd*/, id sender) {
 				SDL_SetWindowFullscreen(s.window, (flags & SDL_WINDOW_FULLSCREEN) == 0u);
 			}
 			break;
-		case kOverlay:
-			TogglePerformanceOverlay();
-			break;
+		case kOverlay: TogglePerformanceOverlay(); break;
 		case kScaleOff:
 			MetalFx::SetUpscaleMode(MetalFx::Mode::Off);
 			SaveInteractiveMenuConfig();
@@ -194,16 +195,14 @@ void HandleMenuAction(id /*self*/, SEL /*_cmd*/, id sender) {
 			SaveInteractiveMenuConfig();
 			MacosMenuSync();
 			break;
-		case kResetFx:
-			MetalFx::ResetHistory();
-			break;
+		case kResetFx: MetalFx::ResetHistory(); break;
 		default: break;
 	}
 }
 
 void LoadInteractiveMenuConfig() {
-	if (const char* title_run = std::getenv("NPS5_TITLE_RUN");
-	    title_run != nullptr && title_run[0] == '1') {
+	if (MenuConfig::UnderNps5Run(EnvLookup)) {
+		std::printf("MetalFX menu: saved choices not loaded (nps5 run); the environment decides\n");
 		return;
 	}
 	const char* data_dir = std::getenv("PS4RECOMP_DATA_DIR");
@@ -215,42 +214,53 @@ void LoadInteractiveMenuConfig() {
 	if (f == nullptr) {
 		return;
 	}
-	char line[128];
-	const bool env_upscale = std::getenv("KYTY_METALFX") != nullptr;
-	const bool env_fg      = std::getenv("KYTY_METALFX_FG") != nullptr;
-	while (std::fgets(line, sizeof(line), f) != nullptr) {
-		char key[32] {}, val[64] {};
-		if (std::sscanf(line, "%31[^=]=%63[^\r\n]", key, val) != 2) {
-			continue;
-		}
-		if (!env_upscale && std::strcmp(key, "upscale") == 0) {
-			if (std::strcmp(val, "temporal") == 0) {
-				MetalFx::SetUpscaleMode(MetalFx::Mode::Temporal);
-			} else if (std::strcmp(val, "spatial") == 0) {
-				MetalFx::SetUpscaleMode(MetalFx::Mode::Spatial);
-			} else if (std::strcmp(val, "off") == 0) {
-				MetalFx::SetUpscaleMode(MetalFx::Mode::Off);
-			}
-		} else if (!env_fg && std::strcmp(key, "framegen") == 0) {
-			MetalFx::SetFrameGenEnabled(std::atoi(val) != 0);
-		}
+	std::string text;
+	char        chunk[256];
+	while (std::fgets(chunk, sizeof(chunk), f) != nullptr) {
+		text += chunk;
 	}
 	std::fclose(f);
+	const bool env_upscale   = std::getenv("KYTY_METALFX") != nullptr;
+	const bool env_frame_gen = std::getenv("KYTY_METALFX_FG") != nullptr;
+	const auto saved         = MenuConfig::ParseSaved(text.c_str(), env_upscale, env_frame_gen);
+	if (saved.upscale != MenuConfig::Upscale::Unset) {
+		MetalFx::SetUpscaleMode(
+		    saved.upscale == MenuConfig::Upscale::Temporal  ? MetalFx::Mode::Temporal
+		    : saved.upscale == MenuConfig::Upscale::Spatial ? MetalFx::Mode::Spatial
+		                                                    : MetalFx::Mode::Off);
+	}
+	if (saved.frame_gen >= 0) {
+		MetalFx::SetFrameGenEnabled(saved.frame_gen != 0);
+	}
+	std::printf("MetalFX menu: loaded %s: upscale=%s framegen=%s%s%s\n", path.c_str(),
+	            saved.upscale == MenuConfig::Upscale::Unset      ? "-"
+	            : saved.upscale == MenuConfig::Upscale::Temporal ? "temporal"
+	            : saved.upscale == MenuConfig::Upscale::Spatial  ? "spatial"
+	                                                             : "off",
+	            saved.frame_gen < 0    ? "-"
+	            : saved.frame_gen != 0 ? "on"
+	                                   : "off",
+	            env_upscale ? " (KYTY_METALFX kept from the environment)" : "",
+	            env_frame_gen ? " (KYTY_METALFX_FG kept from the environment)" : "");
+	std::fflush(stdout);
 }
 
 } // namespace
 
 void MacosMenuInit(SDL_Window* window) {
+	if (!MenuConfig::MenuBarEnabled(EnvLookup)) {
+		return; // KYTY_MACOS_MENUBAR=1 turns the menu bar on; the application keeps its own menu
+		        // otherwise
+	}
 	auto& s  = State();
 	s.window = window;
 
 	LoadInteractiveMenuConfig();
 
 	void* ns_app_cls = objc_getClass("NSApplication");
-	void* app =
-	    ns_app_cls != nullptr
-	        ? reinterpret_cast<IdFn>(objc_msgSend)(ns_app_cls, sel_registerName("sharedApplication"))
-	        : nullptr;
+	void* app = ns_app_cls != nullptr ? reinterpret_cast<IdFn>(objc_msgSend)(
+	                                        ns_app_cls, sel_registerName("sharedApplication"))
+	                                  : nullptr;
 	if (app == nullptr) {
 		return;
 	}
@@ -268,22 +278,23 @@ void MacosMenuInit(SDL_Window* window) {
 		return;
 	}
 	if (s.target == nullptr) {
-		void* inst = reinterpret_cast<IdFn>(objc_msgSend)(
-		    reinterpret_cast<void*>(target_cls), sel_registerName("alloc"));
-		s.target = reinterpret_cast<IdFn>(objc_msgSend)(inst, sel_registerName("init"));
+		void* inst = reinterpret_cast<IdFn>(objc_msgSend)(reinterpret_cast<void*>(target_cls),
+		                                                  sel_registerName("alloc"));
+		s.target   = reinterpret_cast<IdFn>(objc_msgSend)(inst, sel_registerName("init"));
 	}
 
 	const char* title_env = std::getenv("NPS5_WINDOW_TITLE_NAME");
 	std::string app_name  = (title_env != nullptr && title_env[0] != '\0') ? title_env : "Game";
 	if (app_name == "Game") {
-		void* pi = reinterpret_cast<IdFn>(objc_msgSend)(
-		    objc_getClass("NSProcessInfo"), sel_registerName("processInfo"));
+		void* pi = reinterpret_cast<IdFn>(objc_msgSend)(objc_getClass("NSProcessInfo"),
+		                                                sel_registerName("processInfo"));
 		if (pi != nullptr) {
-			void* n = reinterpret_cast<IdFn>(objc_msgSend)(pi, sel_registerName("processName"));
+			void* n     = reinterpret_cast<IdFn>(objc_msgSend)(pi, sel_registerName("processName"));
 			using StrFn = const char* (*)(void*, SEL);
 			const char* u =
-			    n != nullptr ? reinterpret_cast<StrFn>(objc_msgSend)(n, sel_registerName("UTF8String"))
-			                 : nullptr;
+			    n != nullptr
+			        ? reinterpret_cast<StrFn>(objc_msgSend)(n, sel_registerName("UTF8String"))
+			        : nullptr;
 			if (u != nullptr && u[0] != '\0') {
 				app_name = u;
 			}
@@ -309,12 +320,12 @@ void MacosMenuInit(SDL_Window* window) {
 	reinterpret_cast<VoidIdFn>(objc_msgSend)(app_mi, sel_registerName("setSubmenu:"), app_menu);
 
 	// Graphics / MetalFX menu
-	void* gfx_menu = reinterpret_cast<IdFn>(objc_msgSend)(
-	    objc_getClass("NSMenu"), sel_registerName("alloc"));
+	void* gfx_menu =
+	    reinterpret_cast<IdFn>(objc_msgSend)(objc_getClass("NSMenu"), sel_registerName("alloc"));
 	gfx_menu = reinterpret_cast<IdIdFn>(objc_msgSend)(gfx_menu, sel_registerName("initWithTitle:"),
 	                                                  NsString("Graphics"));
-	reinterpret_cast<VoidBoolFn>(objc_msgSend)(
-	    gfx_menu, sel_registerName("setAutoenablesItems:"), 0);
+	reinterpret_cast<VoidBoolFn>(objc_msgSend)(gfx_menu, sel_registerName("setAutoenablesItems:"),
+	                                           0);
 	AddItem(gfx_menu, "Upscaling (MetalFX)", "", 0, 0, nullptr, false);
 	s.scale_off  = AddItem(gfx_menu, "Off (Game Upscaler)", "", 0, kScaleOff, s.target);
 	s.scale_spat = AddItem(gfx_menu, "MetalFX Spatial", "", 0, kScaleSpat, s.target);

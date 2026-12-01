@@ -157,13 +157,13 @@ static void NoteFrame() {
 namespace Libs::Graphics {
 
 struct Presenter::Frame {
-	VulkanImage          image;
-	vk::ImageView        view         = nullptr;
-	uint64_t             present_tick = 0;
-	bool                 busy         = false;
-	bool                 hdr          = false;
-	bool                 blank        = false;
-	MetalFx::FgSnapshot  fg_snap;
+	VulkanImage         image;
+	vk::ImageView       view         = nullptr;
+	uint64_t            present_tick = 0;
+	bool                busy         = false;
+	bool                hdr          = false;
+	bool                blank        = false;
+	MetalFx::FgSnapshot fg_snap;
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
@@ -1741,8 +1741,7 @@ struct Presenter::Impl {
 		Frame* cur  = nullptr;
 	};
 	bool PresentSingle(Frame* source, bool draw_system_overlay, const FgPair* fg_pair,
-	                   float fg_dt_s, bool fg_reset, Frame* fg_interp_target,
-	                   bool& fg_encoded);
+	                   float fg_dt_s, bool fg_reset, Frame* fg_interp_target, bool& fg_encoded);
 	// nps5 load card: the watchdog thread (below Presenter::Impl::Present).
 	void LoadCardLoop(std::stop_token stop);
 	// Presents the last frame with (card = true) or without the load card, only if no game flip
@@ -2383,9 +2382,7 @@ static bool FgClampEnabled() {
 }
 
 static float FgClampEnv(const char* name, float fallback, float low, float high) {
-	const auto* value  = std::getenv(name);
-	const float parsed = value != nullptr ? std::strtof(value, nullptr) : -1.0f;
-	return parsed >= low && parsed <= high ? parsed : fallback;
+	return MetalFx::ClampEnvValue(std::getenv(name), fallback, low, high);
 }
 
 void FgClamp::Record(vk::Device device, vk::CommandBuffer command, vk::ImageView interpolated,
@@ -2409,11 +2406,11 @@ void FgClamp::Record(vk::Device device, vk::CommandBuffer command, vk::ImageView
 		                     "create frame generation clamp sampler");
 		const std::array bindings {
 		    vk::DescriptorSetLayoutBinding {0, vk::DescriptorType::eCombinedImageSampler, 1,
-			                                vk::ShaderStageFlagBits::eFragment},
+		                                    vk::ShaderStageFlagBits::eFragment},
 		    vk::DescriptorSetLayoutBinding {1, vk::DescriptorType::eCombinedImageSampler, 1,
-			                                vk::ShaderStageFlagBits::eFragment},
+		                                    vk::ShaderStageFlagBits::eFragment},
 		    vk::DescriptorSetLayoutBinding {2, vk::DescriptorType::eCombinedImageSampler, 1,
-			                                vk::ShaderStageFlagBits::eFragment}};
+		                                    vk::ShaderStageFlagBits::eFragment}};
 		vk::DescriptorSetLayoutCreateInfo descriptors {};
 		descriptors.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
 		descriptors.bindingCount = static_cast<uint32_t>(bindings.size());
@@ -3210,7 +3207,8 @@ void Presenter::Present(std::span<const Layer> layers) {
 		previous = layer;
 	}
 	if (!hold) {
-		m_impl->Present(fg_prev); // load card: a held black frame is repainted by the load card watchdog
+		m_impl->Present(
+		    fg_prev); // load card: a held black frame is repainted by the load card watchdog
 	}
 	if (fg_prev != nullptr) {
 		m_impl->frames.Release(fg_prev);
@@ -3230,9 +3228,9 @@ void Presenter::ClearLayer(int bus) {
 }
 
 bool Presenter::Impl::PresentSingle(Frame* source, bool draw_system_overlay, const FgPair* fg_pair,
-                                      float fg_dt_s, bool fg_reset, Frame* fg_interp_target,
-                                      bool& fg_encoded) {
-	fg_encoded = false;
+                                    float fg_dt_s, bool fg_reset, Frame* fg_interp_target,
+                                    bool& fg_encoded) {
+	fg_encoded                = false;
 	const auto overlay_visual = GetSystemOverlayVisualState();
 	for (uint32_t attempt = 0; attempt < 2; attempt++) {
 		auto status = [&] {
@@ -3260,9 +3258,8 @@ bool Presenter::Impl::PresentSingle(Frame* source, bool draw_system_overlay, con
 			Frame* shown   = source;
 			if (fg_pair != nullptr && fg_interp_target != nullptr &&
 			    MetalFx::EncodeFrameInterpolation(command, fg_pair->prev->image,
-			                                      fg_pair->cur->image,
-			                                      fg_interp_target->image, fg_pair->cur->fg_snap,
-			                                      fg_dt_s, fg_reset)) {
+			                                      fg_pair->cur->image, fg_interp_target->image,
+			                                      fg_pair->cur->fg_snap, fg_dt_s, fg_reset)) {
 				fg_encoded = true;
 				shown      = fg_interp_target;
 			}
@@ -3339,9 +3336,9 @@ void Presenter::Impl::Present(Frame* fg_prev) {
 	}
 	const auto overlay_visual = GetSystemOverlayVisualState();
 	// Keep black/blank flips in the current color space; only real main-bus frames switch it.
-	auto*      main_frame  = layers[0].frame;
-	const bool hdr_changed = main_frame != nullptr && !main_frame->blank &&
-	                         swapchain.SetHdr(main_frame->hdr);
+	auto*      main_frame = layers[0].frame;
+	const bool hdr_changed =
+	    main_frame != nullptr && !main_frame->blank && swapchain.SetHdr(main_frame->hdr);
 	// Some window systems keep presenting an old swapchain after a resize.
 	if (hdr_changed || swapchain.NeedsResize()) {
 		RecoverSwapchain(Swapchain::Status::Recreate);
@@ -3351,10 +3348,10 @@ void Presenter::Impl::Present(Frame* fg_prev) {
 	}
 	const bool draw_system_overlay = overlay_visual.active || PerformanceOverlayEnabled();
 
-	const auto now_ns = static_cast<uint64_t>(
-	    std::chrono::duration_cast<std::chrono::nanoseconds>(
-	        std::chrono::steady_clock::now().time_since_epoch())
-	        .count());
+	const auto now_ns =
+	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                              std::chrono::steady_clock::now().time_since_epoch())
+	                              .count());
 	if (main_frame != nullptr && !main_frame->blank && fg_prev_flip_ns != 0) {
 		const float raw_dt = static_cast<float>(now_ns - fg_prev_flip_ns) * 1e-9f;
 		if (raw_dt >= 0.004f && raw_dt <= 0.25f) {
@@ -3368,13 +3365,12 @@ void Presenter::Impl::Present(Frame* fg_prev) {
 		fg_prev_flip_ns = now_ns;
 	}
 
-	const bool can_fg =
-	    MetalFx::FrameGenEnabled() && fg_prev != nullptr && main_frame != nullptr &&
-	    !fg_prev->blank && !main_frame->blank && main_frame->fg_snap.Valid() &&
-	    !main_frame->fg_snap.cut &&
-	    fg_prev->image.extent.width == main_frame->image.extent.width &&
-	    fg_prev->image.extent.height == main_frame->image.extent.height &&
-	    fg_prev->image.format == main_frame->image.format;
+	const bool can_fg = MetalFx::FrameGenEnabled() && fg_prev != nullptr && main_frame != nullptr &&
+	                    !fg_prev->blank && !main_frame->blank && main_frame->fg_snap.Valid() &&
+	                    !main_frame->fg_snap.cut &&
+	                    fg_prev->image.extent.width == main_frame->image.extent.width &&
+	                    fg_prev->image.extent.height == main_frame->image.extent.height &&
+	                    fg_prev->image.format == main_frame->image.format;
 
 	if (can_fg) {
 		const vk::Extent2D ext {main_frame->image.extent.width, main_frame->image.extent.height};
@@ -3386,13 +3382,12 @@ void Presenter::Impl::Present(Frame* fg_prev) {
 		bool         fg_encoded = false;
 		const FgPair fg_pair {fg_prev, main_frame};
 		const bool   first_ok = PresentSingle(main_frame, draw_system_overlay, &fg_pair, fg_dt_s,
-		                                    fg_need_reset, fg_interp, fg_encoded);
+		                                      fg_need_reset, fg_interp, fg_encoded);
 		fg_need_reset         = false;
 		if (first_ok && fg_encoded) {
 			if (MetalFx::FrameGenPacingEnabled()) {
-				const auto half_ns = std::min<int64_t>(
-				    static_cast<int64_t>(fg_dt_s * 0.48f * 1e9f), 22'000'000LL);
-				const auto end_ns = static_cast<int64_t>(now_ns) + half_ns;
+				const auto half_ns = MetalFx::PaceHalfIntervalNs(fg_dt_s);
+				const auto end_ns  = static_cast<int64_t>(now_ns) + half_ns;
 				for (;;) {
 					const auto cur_ns = static_cast<int64_t>(
 					    std::chrono::duration_cast<std::chrono::nanoseconds>(

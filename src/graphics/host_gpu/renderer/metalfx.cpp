@@ -108,8 +108,9 @@ std::atomic<uint64_t> g_history_reset_gen {0};
 std::atomic<double>   g_fg_shown_ratio {1.0};
 
 void UpdateRequestedFlag(bool find, bool find_wide, bool ue) {
-	const bool active = g_upscale_mode.load(std::memory_order_relaxed) != Mode::Off ||
-	                    g_fg_enabled.load(std::memory_order_relaxed) || find || find_wide || ue;
+	const bool active =
+	    RequestedFlag(g_upscale_mode.load(std::memory_order_relaxed),
+	                  g_fg_enabled.load(std::memory_order_relaxed), find, find_wide, ue);
 	g_requested_fast.store(active, std::memory_order_release);
 }
 
@@ -188,16 +189,16 @@ struct SnapshotSlot {
 };
 
 struct SnapshotPool {
-	static constexpr uint32_t          kSlots = 6;
-	std::mutex                         mutex;
-	std::array<SnapshotSlot, kSlots>   slots {};
-	uint32_t                           next = 0;
-	FgSnapshot                         pending;
-	uint64_t                           last_reset_gen = 0;
-	uint64_t                           fg_evals       = 0;
-	uint64_t                           fg_flips       = 0;
-	uint64_t                           fg_busy_drops  = 0;
-	int64_t                            fg_print_ns    = 0;
+	static constexpr uint32_t        kSlots = 6;
+	std::mutex                       mutex;
+	std::array<SnapshotSlot, kSlots> slots {};
+	uint32_t                         next = 0;
+	FgSnapshot                       pending;
+	uint64_t                         last_reset_gen = 0;
+	uint64_t                         fg_evals       = 0;
+	uint64_t                         fg_flips       = 0;
+	uint64_t                         fg_busy_drops  = 0;
+	int64_t                          fg_print_ns    = 0;
 };
 
 struct State {
@@ -250,12 +251,12 @@ struct State {
 	uint64_t react_evals   = 0;
 	std::array<DepthPair, 16> depth_pairs {};
 	uint32_t                  depth_next   = 0;
-	bool                      lookup_tried    = false;
-	KkCmdMetalFx              command         = nullptr;
-	KkCmdMetalFxPrep          prep_command    = nullptr;
-	KkCmdMetalFxFg            fg_command      = nullptr;
-	CameraState               camera;
-	SnapshotPool              fg_pool;
+	bool                                                       lookup_tried = false;
+	KkCmdMetalFx                                               command      = nullptr;
+	KkCmdMetalFxPrep                                           prep_command = nullptr;
+	KkCmdMetalFxFg                                             fg_command   = nullptr;
+	CameraState                                                camera;
+	SnapshotPool                                               fg_pool;
 	uint32_t                  last_frame   = 0;
 	uint32_t                  in_w = 0, in_h = 0, out_w = 0, out_h = 0;
 	float                     last_jitter[2] {};
@@ -269,20 +270,15 @@ struct State {
 };
 
 State& Get() {
-	static State s;
+	static State      s;
 	static const bool initialized = [] {
 		if (const char* value = std::getenv("KYTY_METALFX"); value != nullptr) {
-			s.mode = (std::strcmp(value, "1") == 0 || std::strcmp(value, "temporal") == 0)
-			             ? Mode::Temporal
-			         : std::strcmp(value, "spatial") == 0 ? Mode::Spatial
-			                                              : Mode::Off;
+			s.mode = ParseUpscaleMode(value);
 		}
 		s.last_cycle_mode = s.mode;
 		g_upscale_mode.store(s.mode, std::memory_order_relaxed);
 		if (const char* value = std::getenv("KYTY_METALFX_FG"); value != nullptr) {
-			const bool on = std::strcmp(value, "1") == 0 || std::strcmp(value, "on") == 0 ||
-			                std::strcmp(value, "true") == 0 || std::strcmp(value, "2x") == 0;
-			g_fg_enabled.store(on, std::memory_order_relaxed);
+			g_fg_enabled.store(ParseFrameGen(value), std::memory_order_relaxed);
 		}
 		if (const char* value = std::getenv("KYTY_METALFX_FG_PACE"); value != nullptr) {
 			g_fg_pace.store(std::strcmp(value, "0") != 0, std::memory_order_relaxed);
@@ -417,10 +413,10 @@ void Summary(State& s) {
 	}
 	std::printf("MetalFX 10s: %s evaluations %llu of %llu pass draws, resets %llu (%ux%u -> %ux%u, "
 	            "jitter %.3f %.3f px) | game picture kept:%s\n",
-	            s.cycle_every != 0                         ? "cycle"
-	            : GetUpscaleMode() == Mode::Spatial        ? "spatial"
-	            : GetUpscaleMode() == Mode::Temporal       ? "temporal"
-	                                                       : "off",
+	            s.cycle_every != 0                   ? "cycle"
+	            : GetUpscaleMode() == Mode::Spatial  ? "spatial"
+	            : GetUpscaleMode() == Mode::Temporal ? "temporal"
+	                                                 : "off",
 	            static_cast<unsigned long long>(s.evaluations),
 	            static_cast<unsigned long long>(s.pass_draws),
 	            static_cast<unsigned long long>(s.resets), s.in_w, s.in_h, s.out_w, s.out_h,
@@ -450,8 +446,8 @@ void* LookupDriverSymbol(const char* sym) {
 		}
 		if (void* handle = dlopen(name, RTLD_NOLOAD | RTLD_LAZY); handle != nullptr) {
 			auto* symbol = dlsym(handle, sym);
-			std::printf("MetalFX: driver %s %s %s\n", name,
-			            symbol != nullptr ? "has" : "has NO", sym);
+			std::printf("MetalFX: driver %s %s %s\n", name, symbol != nullptr ? "has" : "has NO",
+			            sym);
 			std::fflush(stdout);
 			return symbol;
 		}
@@ -506,7 +502,8 @@ void TransitVulkanImage(vk::CommandBuffer cmd, VulkanImage& img, vk::ImageLayout
 	img.state = {stage, access, layout};
 }
 
-bool EnsureSnapshotSlotImages(GraphicContext& graphics, SnapshotSlot& slot, uint32_t w, uint32_t h) {
+bool EnsureSnapshotSlotImages(GraphicContext& graphics, SnapshotSlot& slot, uint32_t w,
+                              uint32_t h) {
 	if (slot.width == w && slot.height == h && slot.motion.image != nullptr &&
 	    slot.depth.image != nullptr) {
 		return true;
@@ -517,8 +514,8 @@ bool EnsureSnapshotSlotImages(GraphicContext& graphics, SnapshotSlot& slot, uint
 	if (slot.depth.image != nullptr) {
 		graphics.DeleteImage(slot.depth);
 	}
-	slot.width  = 0;
-	slot.height = 0;
+	slot.width          = 0;
+	slot.height         = 0;
 	const auto make_tex = [&](vk::Format fmt, VulkanImage& out) {
 		vk::ImageCreateInfo create {};
 		create.sType         = vk::StructureType::eImageCreateInfo;
@@ -529,9 +526,8 @@ bool EnsureSnapshotSlotImages(GraphicContext& graphics, SnapshotSlot& slot, uint
 		create.format        = fmt;
 		create.tiling        = vk::ImageTiling::eOptimal;
 		create.initialLayout = vk::ImageLayout::eUndefined;
-		create.usage         = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
-		                       vk::ImageUsageFlagBits::eTransferDst |
-		                       vk::ImageUsageFlagBits::eTransferSrc;
+		create.usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
+		               vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc;
 		create.sharingMode = vk::SharingMode::eExclusive;
 		create.samples     = vk::SampleCountFlagBits::e1;
 		return graphics.CreateImage(create, out);
@@ -577,7 +573,7 @@ void CaptureFgSnapshot(State& s, TextureCache& cache, CommandBuffer& buffer, con
 		return;
 	}
 
-	auto&    pool = s.fg_pool;
+	auto&    pool   = s.fg_pool;
 	uint32_t picked = ~0u;
 	{
 		std::lock_guard lock(pool.mutex);
@@ -621,10 +617,10 @@ void CaptureFgSnapshot(State& s, TextureCache& cache, CommandBuffer& buffer, con
 	                   vk::AccessFlagBits2::eShaderStorageWrite);
 
 	KkMetalFxPrepInfo prep {};
-	prep.size       = sizeof(prep);
-	prep.motion     = static_cast<VkImage>(mv.backing.image);
-	prep.depth      = depth != nullptr ? static_cast<VkImage>(depth->backing.image) : VK_NULL_HANDLE;
-	prep.color      = color != nullptr ? static_cast<VkImage>(color->backing.image) : VK_NULL_HANDLE;
+	prep.size   = sizeof(prep);
+	prep.motion = static_cast<VkImage>(mv.backing.image);
+	prep.depth  = depth != nullptr ? static_cast<VkImage>(depth->backing.image) : VK_NULL_HANDLE;
+	prep.color  = color != nullptr ? static_cast<VkImage>(color->backing.image) : VK_NULL_HANDLE;
 	prep.dst_motion = static_cast<VkImage>(slot.motion.image);
 	prep.dst_depth  = static_cast<VkImage>(slot.depth.image);
 	prep.mv_bias[0] = s.mv_jitter * (p.jitter_uv[0] - p.jitter_uv[2]);
@@ -704,7 +700,7 @@ void SetUpscaleMode(Mode mode) {
 	g_upscale_mode.store(mode, std::memory_order_release);
 	g_history_reset_gen.fetch_add(1, std::memory_order_acq_rel);
 	UpdateRequestedFlag(s.find, FindWide(), UeEnabled());
-	const char* label = mode == Mode::Temporal ? "temporal"
+	const char* label = mode == Mode::Temporal  ? "temporal"
 	                    : mode == Mode::Spatial ? "spatial"
 	                                            : "off";
 	std::printf("MetalFX: upscaling mode -> %s\n", label);
@@ -744,8 +740,8 @@ double FrameGenShownRatio() {
 }
 
 void RecordFrameGenShown(bool interpolated) {
-	auto&        s    = Get();
-	auto&        pool = s.fg_pool;
+	auto&        s      = Get();
+	auto&        pool   = s.fg_pool;
 	const double target = interpolated ? 2.0 : 1.0;
 	const double old    = g_fg_shown_ratio.load(std::memory_order_relaxed);
 	g_fg_shown_ratio.store(old + (target - old) * 0.15, std::memory_order_relaxed);
@@ -783,22 +779,17 @@ void NoteCamera(const PreparedBindings& stage) {
 		if (source.address == 0 || source.size != 576) {
 			continue;
 		}
-		const auto* m    = Guest::Ptr<const float>(source.address + 128);
-		const auto  zero = [](float v) { return std::fabs(v) < 1e-6f; };
-		if (!(m[0] > 0.2f && m[5] > 0.2f) || m[5] / m[0] < 1.6f || m[5] / m[0] > 1.9f ||
-		    !zero(m[1]) || !zero(m[4]) || !zero(m[15]) ||
-		    std::fabs(std::fabs(m[11]) - 1.0f) > 1e-5f) {
+		const auto* m = Guest::Ptr<const float>(source.address + 128);
+		Projection  projection;
+		if (!DetectProjection(m, projection)) {
 			continue;
 		}
 		auto&           cam = Get().camera;
 		std::lock_guard lock(cam.mutex);
-		const float     a = m[10], b = m[14];
-		cam.near_plane   = a != 0.0f ? std::clamp(std::fabs(b / a), 0.01f, 10.0f) : 0.1f;
-		cam.far_plane    = std::fabs(a + 1.0f) > 1e-5f
-		                       ? std::clamp(std::fabs(b / (a + 1.0f)), cam.near_plane + 1.0f, 100000.0f)
-		                       : 1000.0f;
-		cam.fov_deg      = 2.0f * std::atan(1.0f / m[5]) * (180.0f / 3.14159265f);
-		cam.aspect       = m[5] / m[0];
+		cam.near_plane   = projection.near_plane;
+		cam.far_plane    = projection.far_plane;
+		cam.fov_deg      = projection.fov_deg;
+		cam.aspect       = projection.aspect;
 		cam.has_matrices = use_matrices;
 		if (use_matrices) {
 			std::memcpy(cam.view_to_clip.data(), m, sizeof(cam.view_to_clip));
@@ -1767,13 +1758,12 @@ bool Execute(State& s, TextureCache& cache, CommandBuffer& buffer, const Pending
 	info.mv_scale[1] = -s.mv_sign * static_cast<float>(p.in_h) * p.mv_mul[1];
 	info.mv_bias[0]  = s.mv_jitter * (p.jitter_uv[0] - p.jitter_uv[2]);
 	info.mv_bias[1]  = s.mv_jitter * (p.jitter_uv[1] - p.jitter_uv[3]);
-	const auto rgen = g_history_reset_gen.load(std::memory_order_acquire);
+	const auto rgen      = g_history_reset_gen.load(std::memory_order_acquire);
 	const bool reset_now = p.cut || p.force_reset || s.last_reset_gen != rgen ||
-	                       (s.last_frame != 0 && p.frame != s.last_frame + 1) ||
-	                       p.in_w != s.in_w || p.in_h != s.in_h || p.out_w != s.out_w ||
-	                       p.out_h != s.out_h;
-	s.last_reset_gen = rgen;
-	info.reset       = reset_now ? 1 : 0;
+	                       (s.last_frame != 0 && p.frame != s.last_frame + 1) || p.in_w != s.in_w ||
+	                       p.in_h != s.in_h || p.out_w != s.out_w || p.out_h != s.out_h;
+	s.last_reset_gen     = rgen;
+	info.reset           = reset_now ? 1 : 0;
 	info.depth_reversed = s.depth_reversed ? 1 : 0;
 	info.auto_exposure  = s.auto_exposure ? 1 : 0;
 	info.depth_mode     = p.temporal && depth == nullptr ? 1 : 0;
@@ -1818,8 +1808,8 @@ bool Execute(State& s, TextureCache& cache, CommandBuffer& buffer, const Pending
 // the viewport jitter (KYTY_METALFX_CYCLE); changed: a new cycle window starts with this pass.
 char CycleConfig(State& s, bool& changed) {
 	const Mode live = g_upscale_mode.load(std::memory_order_acquire);
-	char config = live == Mode::Off ? 'g' : live == Mode::Spatial ? 's' : s.jitter ? 'a' : 't';
-	changed     = live != s.last_cycle_mode;
+	char config     = live == Mode::Off ? 'g' : live == Mode::Spatial ? 's' : s.jitter ? 'a' : 't';
+	changed         = live != s.last_cycle_mode;
 	s.last_cycle_mode = live;
 	if (s.cycle_every != 0) {
 		const auto flips = g_flips.load(std::memory_order_relaxed);

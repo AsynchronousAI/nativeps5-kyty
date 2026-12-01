@@ -782,6 +782,14 @@ target_include_directories(mesh_indirect_env_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(metalfx_ue_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MetalFxUeTests.cpp")
 target_include_directories(metalfx_ue_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# MetalFX frame generation: environment parsing, pacing and projection detection (header only), no GPU.
+add_executable(metalfx_logic_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MetalFxLogicTests.cpp")
+target_include_directories(metalfx_logic_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# macOS menu bar: switch, saved-choice rules and environment precedence (header only), no window.
+add_executable(macos_menu_config_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MacosMenuConfigTests.cpp")
+target_include_directories(macos_menu_config_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # nps5 kprogress2: on-screen compile progress state/animation timing (header only), no GPU.
 add_executable(progress_overlay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ProgressOverlayTests.cpp")
 target_include_directories(progress_overlay_tests PRIVATE "${KYTY_SOURCE_DIR}")
