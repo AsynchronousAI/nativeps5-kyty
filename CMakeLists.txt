@@ -490,6 +490,7 @@ add_gpu_blit_shader(gpu_blit_ms_depth_sample0 gpu_blit_ms_depth_sample0.frag)
 add_gpu_blit_shader(gpu_blit_ms_stencil_sample0 gpu_blit_ms_stencil_sample0.frag)
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_video_out_downscale gpu_video_out_downscale.frag)
+add_gpu_blit_shader(gpu_fg_clamp gpu_fg_clamp.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
@@ -780,6 +781,14 @@ target_include_directories(mesh_indirect_env_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # mfxlayer: FSR 3.1 constant-block detector of the UE upscaler-slot MetalFX adapter (header only), no GPU.
 add_executable(metalfx_ue_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MetalFxUeTests.cpp")
 target_include_directories(metalfx_ue_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# MetalFX frame generation: environment parsing, pacing and projection detection (header only), no GPU.
+add_executable(metalfx_logic_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MetalFxLogicTests.cpp")
+target_include_directories(metalfx_logic_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# macOS menu bar: switch, saved-choice rules and environment precedence (header only), no window.
+add_executable(macos_menu_config_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MacosMenuConfigTests.cpp")
+target_include_directories(macos_menu_config_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # nps5 kprogress2: on-screen compile progress state/animation timing (header only), no GPU.
 add_executable(progress_overlay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ProgressOverlayTests.cpp")

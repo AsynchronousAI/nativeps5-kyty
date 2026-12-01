@@ -25,6 +25,7 @@
 #include "graphics/presentation/window/eventDrain.h"
 #include "graphics/presentation/window/gamepadSensorDispatch.h"
 #include "graphics/presentation/window/hostInput.h"
+#include "graphics/presentation/window/macosMenu.h"
 #include "graphics/presentation/window/padFocus.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "kytyGitVersion.h"
@@ -231,6 +232,18 @@ static void ToggleDesktopFullscreen() {
 		LOGF("Toggle fullscreen failed: %s\n", SDL_GetError());
 	}
 }
+
+#if defined(__APPLE__)
+// The host application exports nps5_framerate_hotkey (NPS5_FRAMERATE_HOTKEY, live frame-rate floor
+// cycle); without it (a host without that module) the key does nothing.
+static void CallHostFramerateHotkey() {
+	static const auto hotkey =
+	    reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "nps5_framerate_hotkey"));
+	if (hotkey != nullptr) {
+		hotkey();
+	}
+}
+#endif
 
 static void GameEventKeyboard(const EventKeyboard& key) {
 	static SDL_Keycode fullscreen_key = SDLK_UNKNOWN;
@@ -533,6 +546,7 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
 			break;
 		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
 			LOGF("Window %" PRIu32 " closed\n", window_event.windowID);
+			loop.need_exit = true;
 			break;
 		case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
 		case SDL_EVENT_WINDOW_HDR_STATE_CHANGED: RefreshDisplayLuminance(window); break;
@@ -593,7 +607,15 @@ void WindowContext::ProcessEvent(double time_s) {
 		switch (event->key.key) {
 #if defined(__APPLE__)
 			// winresize: F11 and Cmd+Ctrl+F (the macOS shortcut) toggle desktop fullscreen;
-			// Alt+Enter too.
+			// Alt+Enter too. Cmd+Q quits cleanly instead of being forwarded to game pad input.
+			case SDLK_Q:
+				if ((event->key.mod & SDL_KMOD_GUI) != 0) {
+					if (pressed) {
+						GameEventQuit(game);
+					}
+					return;
+				}
+				break;
 			case SDLK_F11:
 				if (pressed) {
 					ToggleDesktopFullscreen();
@@ -603,6 +625,17 @@ void WindowContext::ProcessEvent(double time_s) {
 				if ((event->key.mod & SDL_KMOD_GUI) != 0 && (event->key.mod & SDL_KMOD_CTRL) != 0) {
 					if (pressed) {
 						ToggleDesktopFullscreen();
+					}
+					return;
+				}
+				// Cmd+Shift+F: the host's live frame-rate floor cycle (NPS5_FRAMERATE_HOTKEY). When
+				// Kyty owns the window the host's own key pump stands aside, so the key is passed
+				// on from here.
+				if ((event->key.mod & SDL_KMOD_GUI) != 0 &&
+				    (event->key.mod & SDL_KMOD_SHIFT) != 0 &&
+				    (event->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT)) == 0) {
+					if (pressed && !event->key.repeat) {
+						CallHostFramerateHotkey();
 					}
 					return;
 				}
@@ -1444,6 +1477,7 @@ static void WindowCreate(WindowContext& context) {
 	}
 	HostInputInit(context.window);
 	InitializeSystemOverlayInput(context.window);
+	MacosMenuInit(context.window);
 	context.UpdateIcon();
 }
 
@@ -1568,6 +1602,7 @@ void WindowRunEnd() {
 
 void WindowShutdown() {
 	if (g_window != nullptr) {
+		MacosMenuShutdown();
 		HostInputShutdown();
 		Controller::EmergencyShutdown();
 		g_window.reset();
