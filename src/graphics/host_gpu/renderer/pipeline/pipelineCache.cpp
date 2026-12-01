@@ -40,6 +40,7 @@
 #include "graphics/host_gpu/renderer/pipeline/bgQueue.h"
 #include "graphics/host_gpu/renderer/pipeline/bindlessTable.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
+#include "graphics/host_gpu/renderer/pipeline/exitProgramFlush.h"
 #include "graphics/host_gpu/renderer/pipeline/cacheUpgrade.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/kkTag.h"
@@ -10934,8 +10935,13 @@ struct PipelineCache::DriverCacheSaver {
 #ifndef _WIN32
 			if (term_hook && g_term_requested != 0 && !stop.stop_requested()) {
 				const auto pending = created.load(std::memory_order_acquire) - saved_created;
+				urgent_qos();
+				// KYTY_PROGRAM_CACHE_SAVE_ON_EXIT (exitProgramFlush.h): the program cache first; it
+				// is small next to the driver cache, so it is on disk before a following SIGKILL.
+				const auto programs = ExitProgramFlush::Run(cache.m_program_disk.get(),
+				                                            ExitProgramFlush::Enabled());
+				PipelineCacheLog("Program cache: SIGTERM flush {}", ExitProgramFlush::Name(programs));
 				if (pending != 0 && !oversized) {
-					urgent_qos();
 					const auto covered = created.load(std::memory_order_acquire);
 					if (const auto written = cache.WriteDriverCache(true);
 					    written != 0 && written != WriteOversized) {
@@ -11170,6 +11176,16 @@ void PipelineCache::SaveForClose() {
 	// The last-scene memory as Save() keeps it (the host ends the process without Save(); with a
 	// warm cache no new journal record would have written the scene this session ended in).
 	if (m_journal_replay != nullptr) m_journal_replay->NoteScene();
+	// KYTY_PROGRAM_CACHE_SAVE_ON_EXIT (exitProgramFlush.h): window close and Cmd+Q end here, and
+	// the host ends the process without Save(): write the program cache's pending records now.
+	{
+		const auto t0     = std::chrono::steady_clock::now();
+		const auto result = ExitProgramFlush::Run(m_program_disk.get(), ExitProgramFlush::Enabled());
+		PipelineCacheLog("Program cache: close flush {} in {} ms", ExitProgramFlush::Name(result),
+		                 std::chrono::duration_cast<std::chrono::milliseconds>(
+		                     std::chrono::steady_clock::now() - t0)
+		                     .count());
+	}
 	if (m_saver != nullptr) m_saver->RequestCloseSave();
 	// KK's pipeline archive: the window-close exit skips the driver's own exit flush (rc12 gate:
 	// 2,734 compiled pipelines lost, 0 segments on disk). The export writes the pending segment and

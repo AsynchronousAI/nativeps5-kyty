@@ -1373,6 +1373,12 @@ target_include_directories(shader_code_snapshot_tests PRIVATE ${inc_headers})
 add_executable(vram_budget_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VramBudgetTests.cpp")
 target_include_directories(vram_budget_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# nps5 gta-exitflush: KYTY_PROGRAM_CACHE_SAVE_ON_EXIT (pipeline/exitProgramFlush.h) on a stand-in and on the real
+# ProgramDiskCache (synthetic records, temp dir): exit flush, reload, a cut write never damages the file. No GPU.
+add_executable(exit_program_flush_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ExitProgramFlushTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/programDiskCache.cpp")
+target_link_libraries(exit_program_flush_tests common fmt::fmt xxhash libzstd_static)
+target_include_directories(exit_program_flush_tests PRIVATE ${inc_headers} "${KYTY_SOURCE_DIR}")
 # nps5 memgov: KYTY_FOOTPRINT_GOVERNOR state machine (hybrid/footprintGovernor.h), header only.
 add_executable(footprint_governor_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FootprintGovernorTests.cpp")
 target_include_directories(footprint_governor_tests PRIVATE "${KYTY_SOURCE_DIR}")
@@ -2217,6 +2223,7 @@ if(BUILD_TESTING)
 		ENVIRONMENT "KYTY_PIPELINE_PREFETCH=1;KYTY_DRAW_RUN=exit;KYTY_PIPELINE_COLD_SALT=128"
 		TIMEOUT 180)
 	add_test(NAME vram_budget COMMAND $<TARGET_FILE:vram_budget_tests>)
+	add_test(NAME exit_program_flush COMMAND $<TARGET_FILE:exit_program_flush_tests>)
 	add_test(NAME footprint_governor COMMAND $<TARGET_FILE:footprint_governor_tests>)
 	add_test(NAME device_compat COMMAND $<TARGET_FILE:device_compat_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
@@ -3441,6 +3448,7 @@ if(BUILD_TESTING)
 		ue5_bridge_tests
 		pipeline_list_game_files_tests
 		vram_budget_tests
+		exit_program_flush_tests
 		footprint_governor_tests
 		device_compat_tests
 		shader_precompile_tests
