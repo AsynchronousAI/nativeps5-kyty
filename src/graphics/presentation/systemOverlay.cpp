@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/sceneSkip.h"
 #include "graphics/loadCard.h"
+#include "graphics/prepareCardNote.h"
 #include "graphics/presentation/ddsImage.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/window/hostInput.h"
@@ -2090,6 +2091,13 @@ struct SystemOverlay::Impl {
 					              {(screen.x - text_width(small_size, text)) * 0.5f, line_y},
 					              col(255, 199, 51), text);
 					line_y += small_size + gap * 0.5f;
+				}
+				// nps5 prepresume: a continued prepare says how far the stopped one got
+				// (KYTY_PREPARE_CARD_NOTE; unset = no line).
+				if (const auto& note = PrepareCardNote::Get(); !note.empty()) {
+					draw->AddText(font, small_size,
+					              {(screen.x - text_width(small_size, note.c_str())) * 0.5f, line_y},
+					              col(176, 180, 192), note.c_str());
 				}
 			}
 			return;
