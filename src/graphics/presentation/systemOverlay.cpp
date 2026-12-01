@@ -2095,9 +2095,10 @@ struct SystemOverlay::Impl {
 				// nps5 prepresume: a continued prepare says how far the stopped one got
 				// (KYTY_PREPARE_CARD_NOTE; unset = no line).
 				if (const auto& note = PrepareCardNote::Get(); !note.empty()) {
-					draw->AddText(font, small_size,
-					              {(screen.x - text_width(small_size, note.c_str())) * 0.5f, line_y},
-					              col(176, 180, 192), note.c_str());
+					draw->AddText(
+					    font, small_size,
+					    {(screen.x - text_width(small_size, note.c_str())) * 0.5f, line_y},
+					    col(176, 180, 192), note.c_str());
 				}
 			}
 			return;

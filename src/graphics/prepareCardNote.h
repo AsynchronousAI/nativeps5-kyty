@@ -1,11 +1,11 @@
 #pragma once
 
 // nps5 prepresume (v1.4.6): one extra line on the "PREPARING SHADERS X / T" loading card
-// (systemOverlay.cpp), under the count. `nps5 cache prepare` passes it as KYTY_PREPARE_CARD_NOTE when
-// it CONTINUES a prepare that was stopped ("resuming (2207 of 3952 already prepared)"): Kyty replays
-// the whole list again on a kept cache (cacheUpgrade.h: Resume), most of it as cache hits, and the
-// card says why the count restarts. Unset or empty (every other start): nothing is drawn and nothing
-// changes. Header only, no GPU (tests/PrepareCardNoteTests.cpp).
+// (systemOverlay.cpp), under the count. `nps5 cache prepare` passes it as KYTY_PREPARE_CARD_NOTE
+// when it CONTINUES a prepare that was stopped ("resuming (2207 of 3952 already prepared)"): Kyty
+// replays the whole list again on a kept cache (cacheUpgrade.h: Resume), most of it as cache hits,
+// and the card says why the count restarts. Unset or empty (every other start): nothing is drawn
+// and nothing changes. Header only, no GPU (tests/PrepareCardNoteTests.cpp).
 
 #include <cstddef>
 #include <cstdlib>

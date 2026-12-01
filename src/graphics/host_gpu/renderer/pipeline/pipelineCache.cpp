@@ -40,9 +40,9 @@
 #include "graphics/host_gpu/renderer/pipeline/bgQueue.h"
 #include "graphics/host_gpu/renderer/pipeline/bindlessTable.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
-#include "graphics/host_gpu/renderer/pipeline/exitProgramFlush.h"
 #include "graphics/host_gpu/renderer/pipeline/cacheUpgrade.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/pipeline/exitProgramFlush.h"
 #include "graphics/host_gpu/renderer/pipeline/kkTag.h"
 #include "graphics/host_gpu/renderer/pipeline/launchPhase.h"
 #include "graphics/host_gpu/renderer/pipeline/levelDb.h"
@@ -10962,8 +10962,8 @@ struct PipelineCache::DriverCacheSaver {
 				// is small next to the driver cache, so it is on disk before a following SIGKILL.
 				// Once: if the term watcher got there first this waits for its flush (the signal is
 				// passed on below only after the program cache is on disk).
-				const auto programs = term_once.Run(cache.m_program_disk.get(),
-				                                    ExitProgramFlush::Enabled());
+				const auto programs =
+				    term_once.Run(cache.m_program_disk.get(), ExitProgramFlush::Enabled());
 				if (programs.ran_here) {
 					PipelineCacheLog("Program cache: SIGTERM flush {}",
 					                 ExitProgramFlush::Name(programs.result));
@@ -11026,7 +11026,7 @@ struct PipelineCache::DriverCacheSaver {
 	mutable bool     load_hold_logged = false;
 	// While a save runs vkGetPipelineCacheData; pipelines created meanwhile are counted as overlaps.
 	std::atomic<bool> serializing {false};
-	ExitProgramFlush::Once term_once; // the SIGTERM program flush (watcher or saver, once)
+	ExitProgramFlush::Once term_once;     // the SIGTERM program flush (watcher or saver, once)
 	std::jthread           term_programs; // KYTY_PROGRAM_CACHE_SAVE_ON_EXIT term watcher
 	std::jthread      thread; // Last: stopped before the members it uses are destroyed.
 };
@@ -11205,15 +11205,16 @@ void PipelineCache::SaveForClose() {
 	// The last-scene memory as Save() keeps it (the host ends the process without Save(); with a
 	// warm cache no new journal record would have written the scene this session ended in).
 	if (m_journal_replay != nullptr) m_journal_replay->NoteScene();
-	// The driver save starts on the saver thread now, beside the program flush below (the flush took
-	// 0.5-4 s on GTA's 800 MB program file: run first and alone it pushed the driver save that much
-	// closer to the host's exit). RequestCloseSave below waits for it as before.
+	// The driver save starts on the saver thread now, beside the program flush below (the flush
+	// took 0.5-4 s on GTA's 800 MB program file: run first and alone it pushed the driver save that
+	// much closer to the host's exit). RequestCloseSave below waits for it as before.
 	if (m_saver != nullptr) m_saver->BeginCloseSave();
 	// KYTY_PROGRAM_CACHE_SAVE_ON_EXIT (exitProgramFlush.h): window close and Cmd+Q end here, and
 	// the host ends the process without Save(): write the program cache's pending records now.
 	{
-		const auto t0     = std::chrono::steady_clock::now();
-		const auto result = ExitProgramFlush::Run(m_program_disk.get(), ExitProgramFlush::Enabled());
+		const auto t0 = std::chrono::steady_clock::now();
+		const auto result =
+		    ExitProgramFlush::Run(m_program_disk.get(), ExitProgramFlush::Enabled());
 		PipelineCacheLog("Program cache: close flush {} in {} ms", ExitProgramFlush::Name(result),
 		                 std::chrono::duration_cast<std::chrono::milliseconds>(
 		                     std::chrono::steady_clock::now() - t0)
