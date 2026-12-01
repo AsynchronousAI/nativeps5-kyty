@@ -1,5 +1,4 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
-#include "graphics/host_gpu/renderer/cache/unmapHotDrop.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -30,6 +29,7 @@
 #include "graphics/host_gpu/renderer/cache/memtrimUtil.h"
 #include "graphics/host_gpu/renderer/cache/readFaultFrameBurst.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/cache/unmapHotDrop.h"
 #include "graphics/host_gpu/renderer/cache/uploadDma.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -539,11 +539,11 @@ FaultHostReadbackStats& FaultHostReadback() {
 	return stats;
 }
 
-// nps5 side-host-readback: KYTY_SIDE_HOST_READBACK (live, default off; 1, 2, 3: sideHostReadback.h). The
-// command processor's reads of GPU-written buffer bytes on the side path (program lookups'
-// descriptor reads, vertex-input info, packet parsing, indirect args) are copied on the host from
-// the mapped device buffer when their writer completed (or, =2, after waiting for the writer's
-// tick only) instead of a side copy queued behind the whole GPU backlog. Host-only.
+// nps5 side-host-readback: KYTY_SIDE_HOST_READBACK (live, default off; 1, 2, 3:
+// sideHostReadback.h). The command processor's reads of GPU-written buffer bytes on the side path
+// (program lookups' descriptor reads, vertex-input info, packet parsing, indirect args) are copied
+// on the host from the mapped device buffer when their writer completed (or, =2, after waiting for
+// the writer's tick only) instead of a side copy queued behind the whole GPU backlog. Host-only.
 Live::Switch g_side_host_readback("KYTY_SIDE_HOST_READBACK", [](const char* value) -> int64_t {
 	return static_cast<int64_t>(SideHostReadback::ParseMode(value));
 });
@@ -553,9 +553,9 @@ struct SideHostReadbackStats {
 	std::atomic<uint64_t> done {0};
 	std::atomic<uint64_t> bytes {0};
 	std::atomic<uint64_t> ranges {0};
-	std::atomic<uint64_t> done_ns {0};   // host copy time (without a writer wait)
-	std::atomic<uint64_t> waited {0};    // mode 2 copies that waited for their writer
-	std::atomic<uint64_t> waited_ns {0}; // time of those waits
+	std::atomic<uint64_t> done_ns {0};              // host copy time (without a writer wait)
+	std::atomic<uint64_t> waited {0};               // mode 2 copies that waited for their writer
+	std::atomic<uint64_t> waited_ns {0};            // time of those waits
 	std::atomic<uint64_t> waited_skipped_ticks {0}; // backlog ticks behind the writer (skipped)
 	std::atomic<uint64_t> refused[static_cast<size_t>(SideHostReadback::Refusal::Count)] {};
 	std::atomic<uint64_t> queued_ticks {0}; // sum of (newest writer - known GPU tick), refusal 5
@@ -2494,8 +2494,8 @@ uint64_t BufferCache::DropHotPagesForUnmap(uint64_t vaddr, uint64_t size) {
 	if (dropped != 0) {
 		static std::atomic<uint64_t> events {0};
 		static std::atomic<uint64_t> pages {0};
-		const auto                   n     = events.fetch_add(1, std::memory_order_relaxed) + 1;
-		const auto                   total = pages.fetch_add(dropped, std::memory_order_relaxed) + dropped;
+		const auto                   n = events.fetch_add(1, std::memory_order_relaxed) + 1;
+		const auto total = pages.fetch_add(dropped, std::memory_order_relaxed) + dropped;
 		if (n <= 4 || (n & (n - 1)) == 0) {
 			std::fprintf(stderr,
 			             "Unmap hot drop: 0x%016" PRIx64 "+0x%" PRIx64 ": %" PRIu64
@@ -3567,9 +3567,9 @@ void BufferCache::ReadMemoryDrain(uint64_t vaddr, uint64_t size, bool is_write,
 		if (result.refusal < Refusal::Count) {
 			hr.refused[static_cast<size_t>(result.refusal)].fetch_add(1, std::memory_order_relaxed);
 			if (result.refusal == Refusal::QueuedWriter) {
-				hr.queued_ticks.fetch_add(result.newest > result.known ? result.newest - result.known
-				                                                       : 0,
-				                          std::memory_order_relaxed);
+				hr.queued_ticks.fetch_add(
+				    result.newest > result.known ? result.newest - result.known : 0,
+				    std::memory_order_relaxed);
 			}
 		}
 		if (result.action != Action::SideReadback || result.refusal == Refusal::Map) {
@@ -3636,16 +3636,16 @@ BufferCache::HostReadbackResult BufferCache::TryHostReadback(uint64_t window_beg
 	using SideHostReadback::Action;
 	using SideHostReadback::Refusal;
 	EXIT_IF(!GuestGpu::IsGpuThread());
-	HostReadbackResult result;
-	const auto         buffer_begin    = buffer.CpuAddress();
-	const auto         bytes_in_window = window_end - window_begin;
+	HostReadbackResult       result;
+	const auto               buffer_begin    = buffer.CpuAddress();
+	const auto               bytes_in_window = window_end - window_begin;
 	SideHostReadback::Inputs in;
 	in.mode = mode;
 	in.unbounded_pending =
 	    m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick);
-	in.pending_publication = !in.unbounded_pending &&
-	                         (HasPendingBackingPublication(window_begin, bytes_in_window) ||
-	                          OverlapsPendingSideReadback(window_begin, window_end));
+	in.pending_publication =
+	    !in.unbounded_pending && (HasPendingBackingPublication(window_begin, bytes_in_window) ||
+	                              OverlapsPendingSideReadback(window_begin, window_end));
 	in.gpu_image = !in.unbounded_pending && !in.pending_publication &&
 	               m_texture_cache.IsRegionGpuModified(window_begin, bytes_in_window);
 	std::vector<std::pair<uint64_t, uint64_t>> ranges; // (buffer offset, size)
@@ -3657,7 +3657,8 @@ BufferCache::HostReadbackResult BufferCache::TryHostReadback(uint64_t window_beg
 			    m_gpu_modified_ranges.ForEachInRange(
 			        address, size_in, [&](uint64_t start_in, uint64_t end_in) {
 				        ranges.emplace_back(start_in - buffer_begin, end_in - start_in);
-				        newest = std::max(newest, m_write_ticks.MaxTick(start_in, end_in - start_in));
+				        newest =
+				            std::max(newest, m_write_ticks.MaxTick(start_in, end_in - start_in));
 				        bytes += end_in - start_in;
 			        });
 		    });
@@ -3668,7 +3669,7 @@ BufferCache::HostReadbackResult BufferCache::TryHostReadback(uint64_t window_beg
 	if (in.has_dirty) {
 		(void)m_scheduler.IsFree(newest); // refreshes the known GPU tick when needed
 	}
-	in.known_done_tick = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+	in.known_done_tick  = m_scheduler.GetMasterSemaphore().KnownGpuTick();
 	const auto decision = SideHostReadback::Decide(in);
 	result.action       = decision.action;
 	result.refusal      = decision.refusal;
@@ -3743,10 +3744,10 @@ bool BufferCache::TrySideHostReadback(uint64_t vaddr, uint64_t size) {
 	const auto buffer_begin = buffer.CpuAddress();
 	const auto buffer_end   = buffer_begin + buffer.Size();
 	const auto page_begin   = std::max(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), buffer_begin);
-	const auto page_end = std::min(Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE), buffer_end);
-	const auto live_window  = static_cast<uint64_t>(g_side_window_live.Get());
-	const auto window = live_window != 0 ? std::min(live_window, m_side->window) : m_side->window;
-	const auto aligned      = Common::AlignDown(vaddr, window);
+	const auto page_end    = std::min(Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE), buffer_end);
+	const auto live_window = static_cast<uint64_t>(g_side_window_live.Get());
+	const auto window  = live_window != 0 ? std::min(live_window, m_side->window) : m_side->window;
+	const auto aligned = Common::AlignDown(vaddr, window);
 	const auto window_begin = std::max(aligned, buffer_begin);
 	const auto window_end   = std::min(aligned + window, buffer_end);
 	if (((page_begin | page_end | window_begin | window_end) % TRACKER_PAGE_SIZE) != 0) {
@@ -3765,12 +3766,12 @@ bool BufferCache::TrySideHostReadback(uint64_t vaddr, uint64_t size) {
 	if (result.refusal < Refusal::Count) {
 		st.refused[static_cast<size_t>(result.refusal)].fetch_add(1, std::memory_order_relaxed);
 		if (result.refusal == Refusal::QueuedWriter) {
-			st.queued_ticks.fetch_add(result.newest > result.known ? result.newest - result.known : 0,
+			st.queued_ticks.fetch_add(result.newest > result.known ? result.newest - result.known
+			                                                       : 0,
 			                          std::memory_order_relaxed);
 		}
 	}
-	if (result.action != Action::SideReadback || result.refusal == Refusal::Map ||
-	    result.copied) {
+	if (result.action != Action::SideReadback || result.refusal == Refusal::Map || result.copied) {
 		st.eligible.fetch_add(1, std::memory_order_relaxed);
 	}
 	if (!result.copied) {
@@ -3779,7 +3780,8 @@ bool BufferCache::TrySideHostReadback(uint64_t vaddr, uint64_t size) {
 	st.done.fetch_add(1, std::memory_order_relaxed);
 	st.bytes.fetch_add(result.bytes, std::memory_order_relaxed);
 	st.ranges.fetch_add(result.ranges, std::memory_order_relaxed);
-	st.done_ns.fetch_add(ReadFaultDiag::NowNs() - start - result.wait_ns, std::memory_order_relaxed);
+	st.done_ns.fetch_add(ReadFaultDiag::NowNs() - start - result.wait_ns,
+	                     std::memory_order_relaxed);
 	if (result.action == Action::WaitWriterThenCopy) {
 		st.waited.fetch_add(1, std::memory_order_relaxed);
 		st.waited_ns.fetch_add(result.wait_ns, std::memory_order_relaxed);

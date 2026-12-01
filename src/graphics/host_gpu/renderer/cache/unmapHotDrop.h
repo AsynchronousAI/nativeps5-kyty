@@ -33,8 +33,8 @@ namespace Libs::Graphics::UnmapHotDrop {
 // A page the range only touches partly is included (its mapping changes as a whole host page at
 // the least). Empty (first == end) for an empty or overflowing range.
 struct Span {
-	uint64_t first = 0;
-	uint64_t end   = 0;
+	uint64_t               first = 0;
+	uint64_t               end   = 0;
 	[[nodiscard]] bool     Empty() const noexcept { return first >= end; }
 	[[nodiscard]] uint64_t Bytes() const noexcept { return Empty() ? 0 : end - first; }
 };

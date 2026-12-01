@@ -1,9 +1,9 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_SIDEHOSTREADBACK_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_SIDEHOSTREADBACK_H_
 
-// nps5 side-host-readback: the decision of a host readback (BufferCache::TryHostReadback), shared by the
-// write-fault drain (KYTY_FAULT_HOST_READBACK) and the command processor's side-readback reads
-// (KYTY_SIDE_HOST_READBACK).
+// nps5 side-host-readback: the decision of a host readback (BufferCache::TryHostReadback), shared
+// by the write-fault drain (KYTY_FAULT_HOST_READBACK) and the command processor's side-readback
+// reads (KYTY_SIDE_HOST_READBACK).
 //
 // KosmicKrisp has one memory type (host-visible, coherent, device-local), so GPU-written buffer
 // bytes can be copied on the CPU from the mapped device buffer once every writer completed. The
@@ -67,9 +67,9 @@ enum class Refusal : uint8_t {
 
 struct Inputs {
 	Mode     mode                = Mode::Off;
-	uint64_t newest_write_tick   = 0; // max write tick of the window's GPU-dirty bytes
-	uint64_t current_tick        = 0; // the unsubmitted recording's tick
-	uint64_t known_done_tick     = 0; // newest tick known complete on the GPU
+	uint64_t newest_write_tick   = 0;     // max write tick of the window's GPU-dirty bytes
+	uint64_t current_tick        = 0;     // the unsubmitted recording's tick
+	uint64_t known_done_tick     = 0;     // newest tick known complete on the GPU
 	bool     unbounded_pending   = false; // address-writing shader not known complete
 	bool     pending_publication = false; // publication or side readback over the window
 	bool     gpu_image           = false; // GPU-written image over the window

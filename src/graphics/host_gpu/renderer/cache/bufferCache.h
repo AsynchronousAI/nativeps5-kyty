@@ -507,9 +507,10 @@ public:
 	// Invalidate retained results before commands whose writes cannot be bounded to one buffer.
 	// Also disables side readbacks until the current recording is submitted.
 	void InvalidateContentRevisions();
-	// KYTY_UNMAP_HOT_DROP=1 (default off; unmapHotDrop.h): the guest unmaps the range. Its hot pages
-	// return to normal tracking and their shadows are forgotten, so no later settle or hot-page
-	// collection reads pages that no longer exist. Returns the hot pages dropped. GPU thread.
+	// KYTY_UNMAP_HOT_DROP=1 (default off; unmapHotDrop.h): the guest unmaps the range. Its hot
+	// pages return to normal tracking and their shadows are forgotten, so no later settle or
+	// hot-page collection reads pages that no longer exist. Returns the hot pages dropped. GPU
+	// thread.
 	uint64_t DropHotPagesForUnmap(uint64_t vaddr, uint64_t size);
 	// Image content serial (Image::NextContentSerial) taken when the latest unbounded writer was
 	// bound: an image whose ContentSerial is larger was written after it.
@@ -1112,13 +1113,13 @@ private:
 	template <typename Emit>
 	void ForEachPublishedPart(uint64_t address, uint64_t size, Emit&& emit) const;
 
-	// nps5 side-host-readback: host readback of a window's GPU-written bytes (sideHostReadback.h), GPU
-	// thread. [window_begin, window_end) lies in `buffer`. Evaluates the guards (address-writing
-	// shader done, no pending publication / side readback, no GPU-written image), gathers the
-	// window's exact GPU-dirty ranges on GPU-owned tracker pages and their newest write tick, and
-	// decides by `mode`. On a copy (mode 1, or mode 2 after waiting for the writer's tick) the
-	// bytes are read from the mapped device buffer and published like a download's, the ranges
-	// leave the GPU-dirty set and the window's pages lose GPU ownership (copied = true).
+	// nps5 side-host-readback: host readback of a window's GPU-written bytes (sideHostReadback.h),
+	// GPU thread. [window_begin, window_end) lies in `buffer`. Evaluates the guards
+	// (address-writing shader done, no pending publication / side readback, no GPU-written image),
+	// gathers the window's exact GPU-dirty ranges on GPU-owned tracker pages and their newest write
+	// tick, and decides by `mode`. On a copy (mode 1, or mode 2 after waiting for the writer's
+	// tick) the bytes are read from the mapped device buffer and published like a download's, the
+	// ranges leave the GPU-dirty set and the window's pages lose GPU ownership (copied = true).
 	struct HostReadbackResult {
 		SideHostReadback::Action  action  = SideHostReadback::Action::SideReadback;
 		SideHostReadback::Refusal refusal = SideHostReadback::Refusal::None;
