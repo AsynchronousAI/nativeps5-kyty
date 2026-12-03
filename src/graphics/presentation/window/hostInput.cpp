@@ -7,6 +7,7 @@
 #include "common/skipInvalid.h"
 #include "graphics/host_gpu/renderer/sceneSkip.h"
 #include "graphics/presentation/window/hostInputPulse.h"
+#include "graphics/presentation/window/mouseTouch.h"
 #include "libs/controller.h"
 
 #include <SDL3/SDL.h>
@@ -824,7 +825,76 @@ void HostInputMouseButton(uint8_t mouse_button, bool down) {
 	}
 }
 
+namespace {
+// NPS5_MOUSE_TOUCHPAD (mouseTouch.h): the left mouse button as one touch-pad finger.
+MouseTouch::Finger g_mouse_finger;
+
+bool ActivePadHasTouchPad() {
+	const int id = Controller::GetActiveControllerId();
+	if (id <= 0) {
+		return false;
+	}
+	SDL_Gamepad* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
+	return pad != nullptr && SDL_GetNumGamepadTouchpads(pad) > 0;
+}
+
+MouseTouch::Point MouseTouchPoint(float x, float y) {
+	int width  = 0;
+	int height = 0;
+	if (g_mouse_window != nullptr) {
+		SDL_GetWindowSize(g_mouse_window, &width, &height);
+	}
+	return MouseTouch::Normalize(x, y, width, height);
+}
+
+void SendMouseFinger() {
+	const auto at = g_mouse_finger.At();
+	// Finger 1 (as the F6 mode), no touch-pad click.
+	Controller::SetTouchPad(Controller::HOST_INPUT_CONTROLLER_ID, 1, g_mouse_finger.Down(), at.x,
+	                        at.y, false);
+}
+
+// The plain mouse-touch path: true when it handled the event (the F6 mode is off).
+bool PlainMouseTouch(bool press, bool release, float x, float y) {
+	bool f6 = false;
+	{
+		std::scoped_lock lock(g_touchpad_mutex);
+		f6 = g_mouse_touchpad.enabled;
+	}
+	if (f6) {
+		return false;
+	}
+	static const auto setting = MouseTouch::ParseSetting(std::getenv("NPS5_MOUSE_TOUCHPAD"));
+	const auto        p       = MouseTouchPoint(x, y);
+	if (press) {
+		const auto& map   = GetInputMap();
+		const bool mapped = map.Custom() && map.FindMouseButton(SDL_BUTTON_LEFT) != INVALID_CONTROL;
+		if (MouseTouch::Active(setting, false, mapped, ActivePadHasTouchPad()) &&
+		    g_mouse_finger.Press(p)) {
+			SendMouseFinger();
+		}
+	} else if (release) {
+		if (g_mouse_finger.Release(p)) {
+			SendMouseFinger();
+		}
+	} else if (g_mouse_finger.Move(p)) {
+		SendMouseFinger();
+	}
+	return true;
+}
+} // namespace
+
+void HostInputMouseTouchPadMove(float x, float y) {
+	if (PlainMouseTouch(false, false, x, y)) {
+		return;
+	}
+	HostInputMouseTouchPad(true, x, y);
+}
+
 void HostInputMouseTouchPad(bool down, float x, float y) {
+	if (PlainMouseTouch(down, !down, x, y)) {
+		return;
+	}
 	RecordMouseTouchPadPosition(x, y);
 	{
 		std::scoped_lock lock(g_touchpad_mutex);

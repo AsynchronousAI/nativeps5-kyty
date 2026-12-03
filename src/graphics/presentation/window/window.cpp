@@ -332,7 +332,7 @@ static void GameEventMouse([[maybe_unused]] const EventMouse& mb) {
 		}
 	} else if (mb.motion && !mb.touch) {
 		if (mb.left) {
-			HostInputMouseTouchPad(true, static_cast<float>(mb.x), static_cast<float>(mb.y));
+			HostInputMouseTouchPadMove(static_cast<float>(mb.x), static_cast<float>(mb.y));
 		} else {
 			HostInputMouseMotion(static_cast<float>(mb.x), static_cast<float>(mb.y));
 		}

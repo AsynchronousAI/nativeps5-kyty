@@ -1588,6 +1588,10 @@ add_executable(pad_motion_e2e_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PadMotio
 target_link_libraries(pad_motion_e2e_tests common fmt::fmt SDL3::SDL3-static)
 target_include_directories(pad_motion_e2e_tests PRIVATE ${inc_headers})
 
+# Mouse as the touch pad (NPS5_MOUSE_TOUCHPAD): settings, window -> pad mapping, finger life (headers only).
+add_executable(mouse_touch_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MouseTouchTests.cpp")
+target_include_directories(mouse_touch_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # Touch pad: Kyty pad space -> host touch pad, slot map, NPS5_PAD_NET wire v1/v2 (headers only, no SDL).
 add_executable(pad_touch_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PadTouchTests.cpp")
 target_include_directories(pad_touch_tests PRIVATE "${KYTY_SOURCE_DIR}")

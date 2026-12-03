@@ -23,6 +23,9 @@ void               HostInputShutdown();
 void               HostInputKey(int key_code, bool down);
 void               HostInputMouseButton(uint8_t mouse_button, bool down);
 void               HostInputMouseTouchPad(bool down, float x, float y);
+// Mouse motion with the left button held (the touch finger moves; NPS5_MOUSE_TOUCHPAD,
+// mouseTouch.h).
+void                                       HostInputMouseTouchPadMove(float x, float y);
 void               HostInputMouseMotion(float x, float y);
 void               HostInputPadButton(int id, int sdl_button, bool down);
 void               HostInputPadTrigger(int id, bool left, int value);
