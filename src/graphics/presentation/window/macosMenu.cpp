@@ -44,6 +44,7 @@ enum MenuTag : long {
 	kFgOff      = 20,
 	kFgOn       = 21,
 	kResetFx    = 30,
+	kRenderFirst = 50, // Playroom render sizes: kRenderFirst + index
 };
 
 struct MenuItems {
@@ -54,6 +55,10 @@ struct MenuItems {
 	void*       scale_temp = nullptr;
 	void*       fg_off     = nullptr;
 	void*       fg_on      = nullptr;
+	// Astro's Playroom: the render size of the scene, applied at the next launch (patch.render_scale)
+	void*       render_items[4] = {};
+	int         render_index    = 0;
+	bool        render_usable   = false;
 };
 
 MenuItems& State() {
@@ -112,6 +117,82 @@ void AddSeparator(void* menu) {
 	}
 }
 
+// Astro's Playroom (PPSA01325): its render size is the title's own patch (render_scale in the game's settings file).
+constexpr const char* kPlayroomRenderKeys[]   = {"native", "p1440", "p1080", "p720"};
+constexpr const char* kPlayroomRenderLabels[] = {"Native 4K (3840x2160)", "1440p (2560x1440)", "1080p (1920x1080)",
+                                                 "720p (1280x720)"};
+
+bool IsPlayroomTitle() {
+	const char* title_id = std::getenv("NPS5_TITLE_ID");
+	return title_id != nullptr && std::strcmp(title_id, "PPSA01325") == 0;
+}
+
+// <PS4RECOMP_DATA_DIR>/settings/<last folder of NPS5_APP0_DIR>.cfg: the per-game file the runtime reads patch.<key> from.
+std::string GameSettingsFile() {
+	const char* data_dir = std::getenv("PS4RECOMP_DATA_DIR");
+	const char* app0     = std::getenv("NPS5_APP0_DIR");
+	if (data_dir == nullptr || data_dir[0] == '\0' || app0 == nullptr || app0[0] == '\0') {
+		return {};
+	}
+	std::string root(app0);
+	while (root.size() > 1 && root.back() == '/') {
+		root.pop_back();
+	}
+	const auto slash = root.rfind('/');
+	const std::string base = slash == std::string::npos ? root : root.substr(slash + 1);
+	if (base.empty()) {
+		return {};
+	}
+	return std::string(data_dir) + "/settings/" + base + ".cfg";
+}
+
+int ReadPlayroomRender() {
+	const std::string path = GameSettingsFile();
+	std::FILE*        f    = path.empty() ? nullptr : std::fopen(path.c_str(), "r");
+	int               index = 0;
+	if (f != nullptr) {
+		char line[256];
+		while (std::fgets(line, sizeof(line), f) != nullptr) {
+			if (std::strncmp(line, "patch.render_scale=", 19) != 0) {
+				continue;
+			}
+			const std::string value = std::string(line + 19);
+			for (int i = 0; i < 4; i++) {
+				if (value.compare(0, std::strlen(kPlayroomRenderKeys[i]), kPlayroomRenderKeys[i]) == 0) {
+					index = i;
+				}
+			}
+		}
+		std::fclose(f);
+	}
+	return index;
+}
+
+bool WritePlayroomRender(int index) {
+	const std::string path = GameSettingsFile();
+	if (path.empty()) {
+		return false;
+	}
+	std::string text;
+	if (std::FILE* f = std::fopen(path.c_str(), "r"); f != nullptr) {
+		char line[256];
+		while (std::fgets(line, sizeof(line), f) != nullptr) {
+			if (std::strncmp(line, "patch.render_scale=", 19) != 0) {
+				text += line;
+			}
+		}
+		std::fclose(f);
+	}
+	text += std::string("patch.render_scale=") + kPlayroomRenderKeys[index] + "\n";
+	std::FILE* f = std::fopen(path.c_str(), "w");
+	if (f == nullptr) {
+		return false;
+	}
+	std::fputs(text.c_str(), f);
+	std::fclose(f);
+	return true;
+}
+
 void SetChecked(void* item, bool checked) {
 	if (item != nullptr) {
 		reinterpret_cast<VoidLongFn>(objc_msgSend)(item, sel_registerName("setState:"),
@@ -156,6 +237,13 @@ void HandleMenuAction(id /*self*/, SEL /*_cmd*/, id sender) {
 	}
 	const long tag = reinterpret_cast<LongFn>(objc_msgSend)(sender, sel_registerName("tag"));
 	auto&      s   = State();
+	if (tag >= kRenderFirst && tag < kRenderFirst + 4) {
+		if (WritePlayroomRender(static_cast<int>(tag - kRenderFirst))) {
+			s.render_index = static_cast<int>(tag - kRenderFirst);
+			MacosMenuSync();
+		}
+		return;
+	}
 	switch (tag) {
 		case kQuit: {
 			SDL_Event quit {};
@@ -335,6 +423,18 @@ void MacosMenuInit(SDL_Window* window) {
 	s.fg_off = AddItem(gfx_menu, "Off", "", 0, kFgOff, s.target);
 	s.fg_on  = AddItem(gfx_menu, "MetalFX Frame Interpolation (2x)", "", 0, kFgOn, s.target);
 	AddSeparator(gfx_menu);
+	if (IsPlayroomTitle()) {
+		const bool env_set = std::getenv("NPS5_PLAYROOM_RENDER") != nullptr;
+		s.render_index     = ReadPlayroomRender();
+		s.render_usable    = !env_set && !GameSettingsFile().empty();
+		AddSeparator(gfx_menu);
+		AddItem(gfx_menu, "Render Resolution (applies at next launch)", "", 0, 0, nullptr, false);
+		for (int i = 0; i < 4; i++) {
+			s.render_items[i] = AddItem(gfx_menu, kPlayroomRenderLabels[i], "", 0, kRenderFirst + i, s.target, s.render_usable);
+		}
+		AddSeparator(gfx_menu);
+		AddItem(gfx_menu, "Output Resolution", "", 0, 0, nullptr, false);
+	}
 	AddItem(gfx_menu, "Reset Temporal & FrameGen History", "", 0, kResetFx, s.target);
 	reinterpret_cast<VoidIdFn>(objc_msgSend)(gfx_mi, sel_registerName("setSubmenu:"), gfx_menu);
 
@@ -351,6 +451,11 @@ void MacosMenuSync() {
 	SetChecked(s.scale_temp, mode == MetalFx::Mode::Temporal);
 	SetChecked(s.fg_off, !fg);
 	SetChecked(s.fg_on, fg);
+	for (int i = 0; i < 4; i++) {
+		if (s.render_items[i] != nullptr) {
+			SetChecked(s.render_items[i], i == s.render_index);
+		}
+	}
 }
 
 void MacosMenuShutdown() {
