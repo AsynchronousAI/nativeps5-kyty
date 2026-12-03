@@ -143,6 +143,22 @@ inline ProgramsStats LoadPrograms(const std::vector<uint8_t>& image, const std::
 	return st;
 }
 
+// verify --programs: the guest codes (and merged back halves) of EVERY source record of a program cache image, also the ones LoadPrograms
+// leaves out (no input info, SAROS variant keys): the no-code proof only needs the code. Empty codes are skipped. `error` gets a damage note;
+// the records before the damage are returned.
+inline std::vector<std::vector<uint32_t>> ProgramCodes(const std::vector<uint8_t>& image, std::string* error) {
+	std::vector<Kprc::Perm>            perms;
+	std::string                        err;
+	const auto                         parsed = Kprc::Parse(image, &perms, &err);
+	std::vector<std::vector<uint32_t>> out;
+	for (const auto& p: parsed) {
+		if (!p.code.empty()) out.push_back(p.code);
+		if (!p.back_code.empty()) out.push_back(p.back_code);
+	}
+	if (error != nullptr) *error = err;
+	return out;
+}
+
 } // namespace PipelineListTool
 
 #endif /* KYTY_TOOLS_PIPELINE_LIST_PROGRAMS_SOURCE_H_ */

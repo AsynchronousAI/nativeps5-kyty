@@ -179,12 +179,31 @@ void TestDamagedFile() {
 	CHECK(!error.empty() && stats.sources == 1 && sources.size() == 1 && entries.empty());
 }
 
+void TestProgramCodes() {
+	auto f = Header();
+	AddSource(f, 1, SourceKey(4, 0xaa, ComputeKey(), {1, 2, 3}, 0, false, 0));               // compute
+	AddSource(f, 2, SourceKey(1, 0xbb, {7, 8}, {4, 5}, 0, false, 0));                        // vertex without input info: still known code
+	AddSource(f, 3, SourceKey(4, 0xdd, ComputeKey(), {8}, 0, true, 0x1122334455667788ull)); // SAROS variant: still known code
+	AddPerm(f, 1, 0, EmptySpec());
+	std::string error;
+	const auto  codes = ProgramCodes(f, &error);
+	CHECK(error.empty());
+	CHECK(codes.size() == 3);
+	CHECK(codes.size() == 3 && codes[0] == std::vector<uint32_t>({1, 2, 3}) && codes[1] == std::vector<uint32_t>({4, 5}) && codes[2] == std::vector<uint32_t>({8}));
+	auto g = f;
+	g.resize(g.size() - 7);                                                                  // damaged tail: reported, the records before it kept
+	const auto part = ProgramCodes(g, &error);
+	CHECK(!error.empty() && part.size() == 3);
+	CHECK(ProgramCodes(Header(), &error).empty());
+}
+
 } // namespace
 
 int main() {
 	TestComputeInfo();
 	TestLoadPrograms();
 	TestDamagedFile();
+	TestProgramCodes();
 	if (g_failed != 0) {
 		std::printf("PipelineListProgramsTests: %d check(s) failed\n", g_failed);
 		return 1;

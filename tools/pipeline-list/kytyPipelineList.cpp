@@ -82,7 +82,11 @@
 //       file or in any decompressed section. Exit code 1 when one does. A list
 //       with `<runtime>` shaders also needs every one of them covered by a
 //       --shaders journal (the proof then saw their code): "N runtime shaders
-//       not covered" and exit 1 otherwise.
+//       not covered" and exit 1 otherwise. --programs <programs.bin>
+//       (repeatable): the program cache's sources are one more code source of
+//       the proof, like a journal (their code joins the windows and covers
+//       runtime shaders); a list exported with --programs holds sources that
+//       no journal recorded.
 // --game is the game folder (the one with eboot.bin and sce_sys) or a .zar
 // archive of it (the launcher's "Compress game"); every command reads the same
 // files from either, and an export of a folder and of its archive writes the
@@ -1152,6 +1156,27 @@ int Verify(const Arguments& args) {
 				}
 			}
 		}
+	}
+	// --programs: the program cache's guest code (every source record, with or without an input info) is known code too.
+	for (const auto& path: args.programs) {
+		std::vector<uint8_t> programs_image;
+		if (!ReadFile(U8(path), programs_image)) {
+			std::fprintf(stderr, "cannot read %s\n", path.c_str());
+			return 2;
+		}
+		std::string error;
+		const auto  codes = PipelineListTool::ProgramCodes(programs_image, &error);
+		if (!error.empty()) {
+			std::fprintf(stderr, "%s: %s\n", path.c_str(), error.c_str());
+			return 2;
+		}
+		for (const auto& code: codes) {
+			windows.Add({reinterpret_cast<const uint8_t*>(code.data()), code.size() * 4});
+			code_bytes += code.size() * 4;
+			const auto hash = PipelineList::CodeHash({reinterpret_cast<const uint8_t*>(code.data()), code.size() * 4});
+			journaled.insert({hash.low, hash.high});
+		}
+		std::printf("programs %s: %zu codes as known code\n", path.c_str(), codes.size());
 	}
 	std::printf("known code: %llu bytes of %llu listed shaders (%llu resolved) and %zu journal(s): %zu windows (%llu "
 	            "low-entropy windows skipped)\n",
