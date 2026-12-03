@@ -2437,8 +2437,8 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 		const char* v = std::getenv("KYTY_METALFX_AA");
 		return v != nullptr && std::strcmp(v, "1") == 0;
 	}();
-	const bool same_size_ok = aa_1to1 && layout == Layout::Playroom;
-	if (!same_size_ok && (p.in_w >= p.out_w || p.in_h >= p.out_h || p.in_w > s.max_in_w)) {
+	if (!UpscaleSizesOk(p.in_w, p.in_h, p.out_w, p.out_h, s.max_in_w,
+	                    aa_1to1 && layout == Layout::Playroom)) {
 		return Fail(s, Fallback::NoUpscale);
 	}
 	if ((p.temporal || fg_on) && !mv_valid) {

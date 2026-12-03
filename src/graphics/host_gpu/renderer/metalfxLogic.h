@@ -81,6 +81,19 @@ struct Projection {
 	return true;
 }
 
+// Whether a pass's sizes take the scaler (TryMetalFxUpscale): a real upscale, the input smaller
+// than the output in both directions, from an input no wider than max_in_w (KYTY_METALFX_MAX_IN_W).
+// allow_same (KYTY_METALFX_AA=1, Playroom layout only) also takes an input of the output's own size
+// (MetalFX as a temporal anti-aliasing filter), never a larger input and never one wider than
+// max_in_w.
+[[nodiscard]] inline bool UpscaleSizesOk(uint32_t in_w, uint32_t in_h, uint32_t out_w,
+                                         uint32_t out_h, uint32_t max_in_w, bool allow_same) {
+	if (in_w > max_in_w) {
+		return false;
+	}
+	return allow_same ? in_w <= out_w && in_h <= out_h : in_w < out_w && in_h < out_h;
+}
+
 } // namespace Libs::Graphics::MetalFx
 
 #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_METALFXLOGIC_H_

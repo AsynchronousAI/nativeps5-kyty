@@ -137,6 +137,24 @@ int main() {
 	m[11]             = 3.0f;
 	CHECK(!DetectProjection(m, untouched) && untouched.fov_deg == 33.0f); // a rejected matrix writes nothing
 
+	// UpscaleSizesOk: a real upscale only, from an input no wider than max_in_w; allow_same (KYTY_METALFX_AA=1,
+	// Playroom layout) adds the 1:1 case and nothing else (no larger input, max_in_w still holds).
+	CHECK(UpscaleSizesOk(1920, 1080, 3840, 2160, 1920, false));
+	CHECK(!UpscaleSizesOk(1921, 1080, 3840, 2160, 1920, false));   // wider than max_in_w
+	CHECK(!UpscaleSizesOk(3840, 2160, 3840, 2160, 4096, false));   // 1:1 is not an upscale
+	CHECK(!UpscaleSizesOk(1920, 2160, 3840, 2160, 4096, false));   // one direction only
+	CHECK(UpscaleSizesOk(3840, 2160, 3840, 2160, 4096, true));     // 1:1 with allow_same
+	CHECK(UpscaleSizesOk(2560, 1440, 3840, 2160, 4096, true));     // and the upscale
+	CHECK(!UpscaleSizesOk(3840, 2160, 3840, 2160, 1920, true));    // max_in_w holds for 1:1 too
+	CHECK(!UpscaleSizesOk(3840, 2160, 2560, 1440, 4096, true));    // never a downscale
+	CHECK(!UpscaleSizesOk(2560, 2160, 2560, 1440, 4096, true));    // nor a larger input in one direction
+	// Without allow_same it is the check the V1007/V1019/UE layouts always had.
+	for (uint32_t in = 1000; in <= 4000; in += 500) {
+		for (uint32_t out = 1000; out <= 4000; out += 500) {
+			CHECK(UpscaleSizesOk(in, in / 2, out, out / 2, 2560, false) == !(in >= out || in / 2 >= out / 2 || in > 2560));
+		}
+	}
+
 	std::printf("MetalFxLogicTests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }
