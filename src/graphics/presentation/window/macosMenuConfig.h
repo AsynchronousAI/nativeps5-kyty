@@ -92,12 +92,14 @@ struct Saved {
 	return std::string("upscale=") + name + "\nframegen=" + (frame_gen ? "1" : "0") + "\n";
 }
 
-// The render-size choice of a title whose render size is its own runtime patch (patch.render_scale in the per-game
-// settings file <PS4RECOMP_DATA_DIR>/settings/<last folder of NPS5_APP0_DIR>.cfg, read by the translated runtime at
-// the next launch). The menu offers it only for the title that has the patch (macosMenu.cpp).
+// The render-size choice of a title whose render size is its own runtime patch (patch.render_scale
+// in the per-game settings file <PS4RECOMP_DATA_DIR>/settings/<last folder of NPS5_APP0_DIR>.cfg,
+// read by the translated runtime at the next launch). The menu offers it only for the title that
+// has the patch (macosMenu.cpp).
 constexpr const char* kRenderScaleKey = "patch.render_scale=";
 
-// The settings file of the running title, or "" when either variable is missing or the folder name is empty.
+// The settings file of the running title, or "" when either variable is missing or the folder name
+// is empty.
 [[nodiscard]] inline std::string GameSettingsFile(GetEnvFn get) {
 	const char* data_dir = get("PS4RECOMP_DATA_DIR");
 	const char* app0     = get("NPS5_APP0_DIR");
@@ -116,9 +118,10 @@ constexpr const char* kRenderScaleKey = "patch.render_scale=";
 	return std::string(data_dir) + "/settings/" + base + ".cfg";
 }
 
-// Index into keys[0..count) of the file's last patch.render_scale line (a value that starts with the key), else 0
-// (the first key, the title's own size).
-[[nodiscard]] inline int ParseRenderChoice(const std::string& text, const char* const* keys, int count) {
+// Index into keys[0..count) of the file's last patch.render_scale line (a value that starts with
+// the key), else 0 (the first key, the title's own size).
+[[nodiscard]] inline int ParseRenderChoice(const std::string& text, const char* const* keys,
+                                           int count) {
 	int    index = 0;
 	size_t pos   = 0;
 	while (pos < text.size()) {
@@ -141,12 +144,13 @@ constexpr const char* kRenderScaleKey = "patch.render_scale=";
 	return index;
 }
 
-// The file text with every patch.render_scale line replaced by one line for key (other lines kept in order).
+// The file text with every patch.render_scale line replaced by one line for key (other lines kept
+// in order).
 [[nodiscard]] inline std::string WithRenderChoice(const std::string& text, const char* key) {
 	std::string out;
 	size_t      pos = 0;
 	while (pos < text.size()) {
-		size_t end = text.find('\n', pos);
+		size_t     end  = text.find('\n', pos);
 		const bool last = end == std::string::npos;
 		if (last) {
 			end = text.size();

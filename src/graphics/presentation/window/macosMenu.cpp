@@ -35,15 +35,15 @@ constexpr unsigned long kCmdMask  = 1ul << 20u; // NSEventModifierFlagCommand
 constexpr unsigned long kCtrlMask = 1ul << 18u; // NSEventModifierFlagControl
 
 enum MenuTag : long {
-	kQuit       = 1,
-	kFullscreen = 3,
-	kOverlay    = 4,
-	kScaleOff   = 10,
-	kScaleSpat  = 11,
-	kScaleTemp  = 12,
-	kFgOff      = 20,
-	kFgOn       = 21,
-	kResetFx    = 30,
+	kQuit        = 1,
+	kFullscreen  = 3,
+	kOverlay     = 4,
+	kScaleOff    = 10,
+	kScaleSpat   = 11,
+	kScaleTemp   = 12,
+	kFgOff       = 20,
+	kFgOn        = 21,
+	kResetFx     = 30,
 	kRenderFirst = 50, // Playroom render sizes: kRenderFirst + index
 };
 
@@ -55,10 +55,11 @@ struct MenuItems {
 	void*       scale_temp = nullptr;
 	void*       fg_off     = nullptr;
 	void*       fg_on      = nullptr;
-	// Astro's Playroom: the render size of the scene, applied at the next launch (patch.render_scale)
-	void*       render_items[4] = {};
-	int         render_index    = 0;
-	bool        render_usable   = false;
+	// Astro's Playroom: the render size of the scene, applied at the next launch
+	// (patch.render_scale)
+	void* render_items[4] = {};
+	int   render_index    = 0;
+	bool  render_usable   = false;
 };
 
 MenuItems& State() {
@@ -117,10 +118,11 @@ void AddSeparator(void* menu) {
 	}
 }
 
-// Astro's Playroom (PPSA01325): its render size is the title's own patch (render_scale in the game's settings file).
+// Astro's Playroom (PPSA01325): its render size is the title's own patch (render_scale in the
+// game's settings file).
 constexpr const char* kPlayroomRenderKeys[]   = {"native", "p1440", "p1080", "p720"};
-constexpr const char* kPlayroomRenderLabels[] = {"Native 4K (3840x2160)", "1440p (2560x1440)", "1080p (1920x1080)",
-                                                 "720p (1280x720)"};
+constexpr const char* kPlayroomRenderLabels[] = {"Native 4K (3840x2160)", "1440p (2560x1440)",
+                                                 "1080p (1920x1080)", "720p (1280x720)"};
 
 bool IsPlayroomTitle() {
 	const char* title_id = std::getenv("NPS5_TITLE_ID");
@@ -138,7 +140,7 @@ std::string GameSettingsFile() {
 std::string ReadTextFile(const std::string& path) {
 	std::string text;
 	if (std::FILE* f = path.empty() ? nullptr : std::fopen(path.c_str(), "r"); f != nullptr) {
-		char buf[4096];
+		char   buf[4096];
 		size_t n = 0;
 		while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
 			text.append(buf, n);
@@ -157,8 +159,9 @@ bool WritePlayroomRender(int index) {
 	if (path.empty()) {
 		return false;
 	}
-	const std::string text = MenuConfig::WithRenderChoice(ReadTextFile(path), kPlayroomRenderKeys[index]);
-	std::FILE*        f    = std::fopen(path.c_str(), "w");
+	const std::string text =
+	    MenuConfig::WithRenderChoice(ReadTextFile(path), kPlayroomRenderKeys[index]);
+	std::FILE* f = std::fopen(path.c_str(), "w");
 	if (f == nullptr) {
 		return false;
 	}
@@ -400,7 +403,8 @@ void MacosMenuInit(SDL_Window* window) {
 		AddSeparator(gfx_menu);
 		AddItem(gfx_menu, "Render Resolution (applies at next launch)", "", 0, 0, nullptr, false);
 		for (int i = 0; i < 4; i++) {
-			s.render_items[i] = AddItem(gfx_menu, kPlayroomRenderLabels[i], "", 0, kRenderFirst + i, s.target, s.render_usable);
+			s.render_items[i] = AddItem(gfx_menu, kPlayroomRenderLabels[i], "", 0, kRenderFirst + i,
+			                            s.target, s.render_usable);
 		}
 		AddSeparator(gfx_menu);
 		AddItem(gfx_menu, "Output Resolution", "", 0, 0, nullptr, false);
