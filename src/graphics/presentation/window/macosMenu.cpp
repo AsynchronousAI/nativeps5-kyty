@@ -127,45 +127,29 @@ bool IsPlayroomTitle() {
 	return title_id != nullptr && std::strcmp(title_id, "PPSA01325") == 0;
 }
 
-// <PS4RECOMP_DATA_DIR>/settings/<last folder of NPS5_APP0_DIR>.cfg: the per-game file the runtime reads patch.<key> from.
-std::string GameSettingsFile() {
-	const char* data_dir = std::getenv("PS4RECOMP_DATA_DIR");
-	const char* app0     = std::getenv("NPS5_APP0_DIR");
-	if (data_dir == nullptr || data_dir[0] == '\0' || app0 == nullptr || app0[0] == '\0') {
-		return {};
-	}
-	std::string root(app0);
-	while (root.size() > 1 && root.back() == '/') {
-		root.pop_back();
-	}
-	const auto slash = root.rfind('/');
-	const std::string base = slash == std::string::npos ? root : root.substr(slash + 1);
-	if (base.empty()) {
-		return {};
-	}
-	return std::string(data_dir) + "/settings/" + base + ".cfg";
+const char* EnvLookup(const char* name) {
+	return std::getenv(name);
 }
 
-int ReadPlayroomRender() {
-	const std::string path = GameSettingsFile();
-	std::FILE*        f    = path.empty() ? nullptr : std::fopen(path.c_str(), "r");
-	int               index = 0;
-	if (f != nullptr) {
-		char line[256];
-		while (std::fgets(line, sizeof(line), f) != nullptr) {
-			if (std::strncmp(line, "patch.render_scale=", 19) != 0) {
-				continue;
-			}
-			const std::string value = std::string(line + 19);
-			for (int i = 0; i < 4; i++) {
-				if (value.compare(0, std::strlen(kPlayroomRenderKeys[i]), kPlayroomRenderKeys[i]) == 0) {
-					index = i;
-				}
-			}
+std::string GameSettingsFile() {
+	return MenuConfig::GameSettingsFile(EnvLookup);
+}
+
+std::string ReadTextFile(const std::string& path) {
+	std::string text;
+	if (std::FILE* f = path.empty() ? nullptr : std::fopen(path.c_str(), "r"); f != nullptr) {
+		char buf[4096];
+		size_t n = 0;
+		while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+			text.append(buf, n);
 		}
 		std::fclose(f);
 	}
-	return index;
+	return text;
+}
+
+int ReadPlayroomRender() {
+	return MenuConfig::ParseRenderChoice(ReadTextFile(GameSettingsFile()), kPlayroomRenderKeys, 4);
 }
 
 bool WritePlayroomRender(int index) {
@@ -173,18 +157,8 @@ bool WritePlayroomRender(int index) {
 	if (path.empty()) {
 		return false;
 	}
-	std::string text;
-	if (std::FILE* f = std::fopen(path.c_str(), "r"); f != nullptr) {
-		char line[256];
-		while (std::fgets(line, sizeof(line), f) != nullptr) {
-			if (std::strncmp(line, "patch.render_scale=", 19) != 0) {
-				text += line;
-			}
-		}
-		std::fclose(f);
-	}
-	text += std::string("patch.render_scale=") + kPlayroomRenderKeys[index] + "\n";
-	std::FILE* f = std::fopen(path.c_str(), "w");
+	const std::string text = MenuConfig::WithRenderChoice(ReadTextFile(path), kPlayroomRenderKeys[index]);
+	std::FILE*        f    = std::fopen(path.c_str(), "w");
 	if (f == nullptr) {
 		return false;
 	}
@@ -198,10 +172,6 @@ void SetChecked(void* item, bool checked) {
 		reinterpret_cast<VoidLongFn>(objc_msgSend)(item, sel_registerName("setState:"),
 		                                           checked ? 1L : 0L);
 	}
-}
-
-const char* EnvLookup(const char* name) {
-	return std::getenv(name);
 }
 
 void SaveInteractiveMenuConfig() {

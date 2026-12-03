@@ -95,6 +95,35 @@ int main() {
 		}
 	}
 
+	// the render-size choice file of a title with a render_scale patch
+	g_env.clear();
+	CHECK(GameSettingsFile(Env).empty());
+	g_env["PS4RECOMP_DATA_DIR"] = "/u/data";
+	CHECK(GameSettingsFile(Env).empty()); // no app0 folder
+	g_env["NPS5_APP0_DIR"] = "/games/TITLE01/";
+	CHECK(GameSettingsFile(Env) == "/u/data/settings/TITLE01.cfg"); // last folder, trailing slashes dropped
+	g_env["NPS5_APP0_DIR"] = "app0";
+	CHECK(GameSettingsFile(Env) == "/u/data/settings/app0.cfg");
+	g_env["NPS5_APP0_DIR"] = "/";
+	CHECK(GameSettingsFile(Env).empty());
+	g_env["PS4RECOMP_DATA_DIR"] = "";
+	g_env["NPS5_APP0_DIR"] = "/games/TITLE01";
+	CHECK(GameSettingsFile(Env).empty());
+
+	static const char* const kKeys[] = {"native", "p1440", "p1080", "p720"};
+	CHECK(ParseRenderChoice("", kKeys, 4) == 0);
+	CHECK(ParseRenderChoice("patch.render_scale=p1080\n", kKeys, 4) == 2);
+	CHECK(ParseRenderChoice("a=1\npatch.render_scale=p720", kKeys, 4) == 3);              // no trailing newline
+	CHECK(ParseRenderChoice("patch.render_scale=p720\npatch.render_scale=p1440\n", kKeys, 4) == 1); // the last line wins
+	CHECK(ParseRenderChoice("patch.render_scale=bogus\n", kKeys, 4) == 0);
+	CHECK(ParseRenderChoice("xpatch.render_scale=p720\n", kKeys, 4) == 0);                // only a line that starts with the key
+	CHECK(WithRenderChoice("", "p1080") == "patch.render_scale=p1080\n");
+	CHECK(WithRenderChoice("a=1\npatch.render_scale=p720\nb=2", "native") == "a=1\nb=2\npatch.render_scale=native\n");
+	CHECK(WithRenderChoice("patch.render_scale=p720\npatch.render_scale=p1440\n", "p720") == "patch.render_scale=p720\n");
+	for (int i = 0; i < 4; i++) {
+		CHECK(ParseRenderChoice(WithRenderChoice("x=y\n", kKeys[i]), kKeys, 4) == i); // what the menu writes reads back
+	}
+
 	std::printf("MacosMenuConfigTests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }
