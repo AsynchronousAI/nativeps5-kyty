@@ -202,3 +202,9 @@ KYTY_GPU_NID(135, "XlNp7jzGiPo", "libSceAgcDriver.prx", "AgcDriverSetTFRing", KY
 KYTY_GPU_NID(136, "-Ozn0F1AFRg", "libSceVideoOut.prx", "VideoOutDeleteFlipEvent",
              KYTY_GPU_BINDING_KYTY)
 KYTY_GPU_NID(137, "U46NwOiJpys", "libSceVideoOut.prx", "VideoOutSubmitFlip", KYTY_GPU_BINDING_KYTY)
+KYTY_GPU_NID(138, "GIIW2J37e70", "libSceAgc.prx", "AgcDcbSetIndexSize", KYTY_GPU_BINDING_KYTY)
+KYTY_GPU_NID(139, "IxYiarKlXxM", "libSceAgc.prx", "AgcDmaDataPatchSetDstAddressOrOffset",
+             KYTY_GPU_BINDING_KYTY)
+KYTY_GPU_NID(140, "cdDRpqcFGbU", "libSceAgc.prx", "AgcDmaDataPatchSetSrcAddressOrOffsetOrImmediate",
+             KYTY_GPU_BINDING_KYTY)
+KYTY_GPU_NID(141, "nApJjpKNBl4", "libSceAgc.prx", "AgcFuseShaderHalves", KYTY_GPU_BINDING_KYTY)
