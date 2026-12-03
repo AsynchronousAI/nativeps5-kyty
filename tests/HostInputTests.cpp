@@ -57,6 +57,15 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
 }
 } // namespace Fake
 
+// hostInput.cpp asks sceneSkip.cpp whether the scenery keys 4-9 are reserved (KYTY_SCENE_KEYS=1).
+// The renderer is not linked here; the stub keeps them free, as with the variable unset.
+#include "graphics/host_gpu/renderer/sceneSkip.h"
+namespace Libs::Graphics::SceneSkip {
+bool KeysEnabled() noexcept {
+	return false;
+}
+} // namespace Libs::Graphics::SceneSkip
+
 #define SDL_GetGamepadFromID Fake::GetGamepadFromID
 #define SDL_GetGamepadAxis   Fake::GetGamepadAxis
 #define SDL_GetTicks         Fake::GetTicks
@@ -95,6 +104,10 @@ void SetTouchPad(int id, int finger, bool down, float x, float y, bool click) {
 void SetRightStick(int, int, int) {}
 void ToggleGyroEmulation(int) {}
 void CycleSetting(Setting) {}
+// No game controller is active: the mouse touch pad follows its default (on without a pad of its own).
+int GetActiveControllerId() {
+	return 0;
+}
 } // namespace Libs::Controller
 
 namespace {
