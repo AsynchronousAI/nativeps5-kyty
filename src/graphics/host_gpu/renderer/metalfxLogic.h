@@ -94,6 +94,64 @@ struct Projection {
 	return allow_same ? in_w <= out_w && in_h <= out_h : in_w < out_w && in_h < out_h;
 }
 
+// nps5 prmfx: the "input" form of KYTY_METALFX_PASS, "<hash>:input" or "<hash>:input:<index>"
+// (suffix = the text after the hash). True for that form; index = the bound image to scale, -1 =
+// chosen by shape (PickInputImage). Anything else (":inputx", ":input:", ":input:-1", ":input:a")
+// is not this form.
+[[nodiscard]] inline bool ParseInputSuffix(const char* suffix, int& index) {
+	index = -1;
+	if (suffix == nullptr || std::strncmp(suffix, ":input", 6) != 0) {
+		return false;
+	}
+	const char* rest = suffix + 6;
+	if (*rest == '\0') {
+		return true;
+	}
+	if (*rest != ':' || rest[1] < '0' || rest[1] > '9') {
+		return false;
+	}
+	char*      end   = nullptr;
+	const long value = std::strtol(rest + 1, &end, 10);
+	if (end == nullptr || *end != '\0' || value < 0 || value > 63) {
+		return false;
+	}
+	index = static_cast<int>(value);
+	return true;
+}
+
+// nps5 prmfx: which bound image of a draw MetalFX scales up to the draw's colour target before
+// the draw runs (KYTY_METALFX_PASS=<hash>:input): an image smaller than the target in both
+// directions, at least 960 wide, with the target's aspect within one texel (|w*H - h*W| <= W + H),
+// the widest such image; with index >= 0 only that image is considered. -1: none (the draw is
+// left alone).
+struct ImageExtent {
+	uint32_t width = 0, height = 0;
+	bool     present = false; // resident 2D colour image
+};
+[[nodiscard]] inline int PickInputImage(const ImageExtent* images, size_t count, uint32_t target_w,
+                                        uint32_t target_h, int index) {
+	int      picked = -1;
+	uint32_t best_w = 0;
+	for (size_t i = 0; i < count; i++) {
+		if (index >= 0 && static_cast<size_t>(index) != i) {
+			continue;
+		}
+		const auto& im = images[i];
+		if (!im.present || im.width < 960 || im.width >= target_w || im.height >= target_h) {
+			continue;
+		}
+		const int64_t skew = static_cast<int64_t>(im.width) * target_h -
+		                     static_cast<int64_t>(im.height) * target_w;
+		const int64_t tolerance = static_cast<int64_t>(target_w) + target_h;
+		if (skew > tolerance || skew < -tolerance || im.width <= best_w) {
+			continue;
+		}
+		picked = static_cast<int>(i);
+		best_w = im.width;
+	}
+	return picked;
+}
+
 } // namespace Libs::Graphics::MetalFx
 
 #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_METALFXLOGIC_H_

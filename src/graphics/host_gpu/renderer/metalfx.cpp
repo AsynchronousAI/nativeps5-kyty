@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -145,7 +146,12 @@ struct DepthPair {
 // Playroom: the TaaLite resolve of Astro's Playroom (PPSA01325). Words 0-1 the output size, 2-3
 // that size minus 1, 4 the camera-cut flag, 5 the frame counter, 7 the motion-valid flag. Its input
 // is the output size (no scaling).
-enum class Layout : uint8_t { V1019, V1007, Blit, Ue, Playroom };
+// Input (prmfx, KYTY_METALFX_PASS=<hash>:input[:<index>]): a draw that samples a scene-size image
+// into a larger colour target (a final tone-map / colour-blend pass drawing the scene into the
+// display buffer). MetalFX scales that image up to the target size into an image of its own, and
+// the game's draw then runs with that image bound in place of the scene image: the pass's own
+// work (tone map, colour grading) stays, and passes drawn after it (menus, HUD) stay sharp.
+enum class Layout : uint8_t { V1019, V1007, Blit, Ue, Playroom, Input };
 struct PassProfile {
 	uint64_t hash;
 	Layout   layout;
@@ -234,6 +240,15 @@ struct State {
 	bool        compute_replace = false; // KYTY_METALFX_COMPUTE_REPLACE
 	int         blit_index      = -1;    // KYTY_METALFX_PASS=<hash>:blit:<index>, -1 = auto
 	bool        blit_auto       = false; // KYTY_METALFX_PASS=auto:blit (no hash: by shape)
+	int         input_index     = -1;    // KYTY_METALFX_PASS=<hash>:input:<index>, -1 = by shape
+	// The scaled copies of the Input layout, one per (size, format), kept until exit (a draw in
+	// flight may still read one; a title has one or two final-pass sizes).
+	struct InputImage {
+		VulkanImage   image;
+		vk::ImageView view = nullptr;
+	};
+	std::vector<std::unique_ptr<InputImage>> input_images;
+	uint64_t                                 input_evals = 0, input_skips = 0;
 	uint64_t    win_draws = 0, win_scene = 0; // pass draws of the current cycle window; those with a scene-size input
 	uint32_t    win_in_w = 0, win_in_h = 0;
 	uint32_t jitter_index   = 0;
@@ -302,6 +317,10 @@ State& Get() {
 				                : (end != nullptr && std::strcmp(end, ":playroom") == 0)
 				                    ? Layout::Playroom
 				                    : Layout::V1007;
+				if (int input_index = -1; ParseInputSuffix(end, input_index)) {
+					s.pass_layout = Layout::Input;
+					s.input_index = input_index;
+				}
 				if (end != nullptr && std::strncmp(end, ":blit", 5) == 0) {
 					s.pass_layout = Layout::Blit;
 					s.blit_index  = end[5] == ':' ? std::atoi(end + 6) : -1;
@@ -2217,6 +2236,140 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 			            out_im->info.extent.height, vk::to_string(out_im->backing.format).c_str());
 		}
 		std::fflush(stdout);
+	}
+	if (layout == Layout::Input) {
+		if (live_mode == Mode::Off) {
+			s.pass_draws--;
+			return false;
+		}
+		auto&        icache = m_context.GetTextureCache();
+		const Image* target = output ? icache.TryGetImage(output) : nullptr;
+		if (color_count != 1 || target == nullptr) {
+			return Fail(s, Fallback::Bindings);
+		}
+		std::array<ImageExtent, 16> extents {};
+		const size_t                count = std::min(pixel.images.size(), extents.size());
+		for (size_t i = 0; i < count; i++) {
+			const auto&  binding = pixel.images[i];
+			const Image* image   = binding.image_id ? icache.TryGetImage(binding.image_id) : nullptr;
+			if (image != nullptr && image->backing.image != nullptr && image->info.samples == 1 &&
+			    !image->info.IsDepth() && binding.image_view && binding.mip_views.empty()) {
+				extents[i] = {image->info.extent.width, image->info.extent.height, true};
+			}
+		}
+		const uint32_t out_w = target->info.extent.width, out_h = target->info.extent.height;
+		const int      pick  = PickInputImage(extents.data(), count, out_w, out_h, s.input_index);
+		if (pick < 0 || extents[static_cast<size_t>(pick)].width > s.max_in_w) {
+			s.input_skips++;
+			return Fail(s, Fallback::NoUpscale);
+		}
+		bool       input_changed = false;
+		const char input_config  = CycleConfig(s, input_changed);
+		if (input_config == 'g') {
+			Summary(s);
+			return false;
+		}
+		EnsureDriverCommands(s);
+		if (s.command == nullptr) {
+			return Fail(s, Fallback::NoDriver);
+		}
+		auto&            scene  = icache.GetImage(pixel.images[static_cast<size_t>(pick)].image_id);
+		const vk::Format format = scene.backing.format;
+		const uint32_t   in_w = scene.info.extent.width, in_h = scene.info.extent.height;
+		State::InputImage* copy = nullptr;
+		for (auto& entry: s.input_images) {
+			if (entry->image.extent.width == out_w && entry->image.extent.height == out_h &&
+			    entry->image.format == format) {
+				copy = entry.get();
+			}
+		}
+		if (copy == nullptr) {
+			auto&               graphics = m_context.GetGraphics();
+			auto                entry    = std::make_unique<State::InputImage>();
+			vk::ImageCreateInfo create {};
+			create.sType         = vk::StructureType::eImageCreateInfo;
+			create.imageType     = vk::ImageType::e2D;
+			create.extent        = vk::Extent3D {out_w, out_h, 1};
+			create.mipLevels     = 1;
+			create.arrayLayers   = 1;
+			create.format        = format;
+			create.tiling        = vk::ImageTiling::eOptimal;
+			create.initialLayout = vk::ImageLayout::eUndefined;
+			create.usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
+			               vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc;
+			create.sharingMode = vk::SharingMode::eExclusive;
+			create.samples     = vk::SampleCountFlagBits::e1;
+			if (!graphics.CreateImage(create, entry->image)) {
+				return Fail(s, Fallback::Refused);
+			}
+			vk::ImageViewCreateInfo view_info {};
+			view_info.image            = entry->image.image;
+			view_info.viewType         = vk::ImageViewType::e2D;
+			view_info.format           = format;
+			view_info.subresourceRange = vk::ImageSubresourceRange {
+			    vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+			if (graphics.device.createImageView(&view_info, nullptr, &entry->view) !=
+			    vk::Result::eSuccess) {
+				graphics.DeleteImage(entry->image);
+				return Fail(s, Fallback::Refused);
+			}
+			std::printf("MetalFX input: shader %016llx scales image %d %ux%u:%s to %ux%u before the "
+			            "draw\n",
+			            static_cast<unsigned long long>(hash), pick, in_w, in_h,
+			            vk::to_string(format).c_str(), out_w, out_h);
+			std::fflush(stdout);
+			copy = entry.get();
+			s.input_images.push_back(std::move(entry));
+		}
+		// Outside rendering (BeginRendering of the draw follows), the recorder drained.
+		buffer.EndRendering();
+		const auto cmd = buffer.Handle();
+		scene.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead,
+		              {}, cmd);
+		TransitVulkanImage(cmd, copy->image, vk::ImageLayout::eGeneral,
+		                   vk::PipelineStageFlagBits2::eAllCommands,
+		                   vk::AccessFlagBits2::eShaderStorageRead |
+		                       vk::AccessFlagBits2::eShaderStorageWrite);
+		KkMetalFxInfo info {};
+		info.size   = KK_INFO_V1_SIZE;
+		info.mode   = 2;
+		info.color  = static_cast<VkImage>(scene.backing.image);
+		info.output = static_cast<VkImage>(copy->image.image);
+		info.in_w   = in_w;
+		info.in_h   = in_h;
+		info.reset  = input_changed ? 1 : 0;
+		const int result = s.command(static_cast<VkCommandBuffer>(cmd), &info);
+		buffer.ForgetBoundState();
+		if (result != 1) {
+			return Fail(s, Fallback::Refused);
+		}
+		// MetalFX wrote the copy (shader write); the draw samples it.
+		copy->image.state.access_mask = vk::AccessFlagBits2::eShaderStorageWrite;
+		TransitVulkanImage(cmd, copy->image, vk::ImageLayout::eShaderReadOnlyOptimal,
+		                   vk::PipelineStageFlagBits2::eAllCommands,
+		                   vk::AccessFlagBits2::eShaderSampledRead);
+		// The draw binds the copy's view in place of the scene image's. The image id stays the
+		// scene's (its transitions and hazards are the draw's as before); the memo and the draw run
+		// must not carry the substituted view to another draw, so both start over.
+		auto& binding         = pixel.images[static_cast<size_t>(pick)];
+		binding.image_view    = copy->view;
+		binding.memo_tag      = 0;
+		pixel.texture_program = nullptr;
+		pixel.texture_words.clear();
+		m_run.valid        = false;
+		m_run_active       = false;
+		m_run_targets_kept = false;
+		for (auto& record: m_run_kept) {
+			record.valid = false;
+		}
+		s.input_evals++;
+		s.evaluations++;
+		s.in_w  = in_w;
+		s.in_h  = in_h;
+		s.out_w = out_w;
+		s.out_h = out_h;
+		Summary(s);
+		return false;
 	}
 	if (layout == Layout::Blit) {
 		if (live_mode == Mode::Off) {

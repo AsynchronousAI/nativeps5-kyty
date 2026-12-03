@@ -155,6 +155,40 @@ int main() {
 		}
 	}
 
+	// prmfx: KYTY_METALFX_PASS=<hash>:input[:<index>]
+	int idx = 7;
+	CHECK(ParseInputSuffix(":input", idx) && idx == -1);
+	CHECK(ParseInputSuffix(":input:0", idx) && idx == 0);
+	CHECK(ParseInputSuffix(":input:12", idx) && idx == 12);
+	CHECK(!ParseInputSuffix(":input:", idx) && idx == -1);
+	CHECK(!ParseInputSuffix(":input:-1", idx));
+	CHECK(!ParseInputSuffix(":input:a", idx));
+	CHECK(!ParseInputSuffix(":input:1x", idx));
+	CHECK(!ParseInputSuffix(":input:64", idx));
+	CHECK(!ParseInputSuffix(":inputx", idx));
+	CHECK(!ParseInputSuffix(":blit", idx));
+	CHECK(!ParseInputSuffix(":playroom", idx));
+	CHECK(!ParseInputSuffix("", idx));
+	CHECK(!ParseInputSuffix(nullptr, idx));
+
+	// prmfx: the scene image of a final pass (1920x1080 scene + a 1x1 exposure image into 3840x2160)
+	{
+		const ImageExtent fin[2] = {{1920, 1080, true}, {1, 1, true}};
+		CHECK(PickInputImage(fin, 2, 3840, 2160, -1) == 0);
+		CHECK(PickInputImage(fin, 2, 3840, 2160, 0) == 0);
+		CHECK(PickInputImage(fin, 2, 3840, 2160, 1) == -1);   // the named image does not fit
+		CHECK(PickInputImage(fin, 2, 1920, 1080, -1) == -1);  // same size: nothing to scale
+		const ImageExtent wide[3] = {{1280, 720, true}, {2560, 1440, true}, {960, 540, true}};
+		CHECK(PickInputImage(wide, 3, 3840, 2160, -1) == 1);  // the widest
+		const ImageExtent odd[3] = {{1920, 1200, true}, {1024, 1024, true}, {2560, 1440, false}};
+		CHECK(PickInputImage(odd, 3, 3840, 2160, -1) == -1);  // other aspect / not resident
+		const ImageExtent near[1] = {{1919, 1080, true}};
+		CHECK(PickInputImage(near, 1, 3840, 2160, -1) == 0);  // within one texel of the aspect
+		const ImageExtent small[1] = {{800, 450, true}};
+		CHECK(PickInputImage(small, 1, 3840, 2160, -1) == -1); // below 960 wide
+		CHECK(PickInputImage(nullptr, 0, 3840, 2160, -1) == -1);
+	}
+
 	std::printf("MetalFxLogicTests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

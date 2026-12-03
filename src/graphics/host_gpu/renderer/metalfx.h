@@ -135,6 +135,13 @@ void               FindLog(const char* kind, const PreparedBindings& bindings, T
 //   KYTY_METALFX_PASS=auto:blit (experiments): any such draw by shape (target >= 2560 wide, exactly
 //   one bound image > 8 texels, >= 960 wide, the target's aspect); "MetalFX blit: auto shader"
 //   names it.
+// KYTY_METALFX_PASS=<hash>:input[:<image index>] (prmfx): a draw that samples a scene-size image
+//   into a larger colour target and does more than copy it (a final tone-map / colour-blend pass
+//   into the display buffer): the SPATIAL scaler writes that image at the target size into an
+//   image of its own (same format; kept until exit), and the game's draw then runs with it bound
+//   in place of the scene image. The image is the widest bound one smaller than the target with
+//   its aspect (>= 960 wide, <= KYTY_METALFX_MAX_IN_W), or the given index. Needs KYTY_METALFX on;
+//   "MetalFX input:" names the pass once per size. Any fallback leaves the draw as the game's.
 // KYTY_METALFX_UE=log|fsr3 (metalfxUe.h): UE's third-party temporal upscaler slot with the FSR3
 // plugin
 //   enabled by cvar (r.FidelityFX.FSR3.Enabled=1, dynamic resolution off). log: one "MetalFX ue:"
