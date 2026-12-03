@@ -24,6 +24,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/eventDrain.h"
 #include "graphics/presentation/window/gamepadSensorDispatch.h"
+#include "graphics/presentation/window/gamepadTouchDispatch.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/macosMenu.h"
 #include "graphics/presentation/window/padFocus.h"
@@ -872,13 +873,7 @@ void WindowContext::ProcessEvent(double time_s) {
 
 		case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN:
 		case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION:
-		case SDL_EVENT_GAMEPAD_TOUCHPAD_UP:
-			if (event->gtouchpad.touchpad == 0) {
-				Controller::SetTouchPad(event->gtouchpad.which, event->gtouchpad.finger,
-				                        event->gtouchpad.type != SDL_EVENT_GAMEPAD_TOUCHPAD_UP,
-				                        event->gtouchpad.x, event->gtouchpad.y);
-			}
-			break;
+		case SDL_EVENT_GAMEPAD_TOUCHPAD_UP: DispatchGamepadTouchpad(event->gtouchpad); break;
 
 		case SDL_EVENT_GAMEPAD_SENSOR_UPDATE: {
 			DispatchGamepadSensor(event->gsensor);

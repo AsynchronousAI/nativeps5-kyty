@@ -12,6 +12,7 @@
 #include "libs/dualSenseHaptics.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
+#include "libs/netPadWire.h"
 #include "libs/padData.h"
 
 #include <SDL3/SDL.h>
@@ -979,19 +980,20 @@ void GetTriggerEffectState(int32_t* state) {
 	g_players[0]->GetTriggerEffectState(state);
 }
 
-// NPS5_PAD_NET=<port>: a controller forwarded from another machine (28-byte packets over a loopback
-// TCP stream, normally an SSH local forward) drives the host-input port like the keyboard does. Off
+// NPS5_PAD_NET=<port>: a controller forwarded from another machine (packets over a loopback TCP
+// stream, normally an SSH local forward) drives the host-input port like the keyboard does. Off
 // unless the variable is set; listens on 127.0.0.1 only, one client; no packet for 500 ms or a
-// disconnect releases everything. No rumble goes back.
-//   u16 magic 0x504e | u8 ver 1 | u8 flags | u32 seq | u32 ms | u32 buttons (bit n = SDL gamepad
-//   button n) | i16 axes[6]
+// disconnect releases everything. No rumble goes back. Wire format and version negotiation:
+// libs/netPadWire.h (v1 = buttons + axes, v2 adds two touch-pad contacts; the listener's hello lets
+// a new sender use v2, an old sender keeps v1).
 namespace {
 std::atomic<bool> g_netpad_stop {false};
 std::thread       g_netpad_thread;
 
 struct NetPadState {
-	uint32_t pad = 0; // PS button bits currently pressed by the forwarded pad
-	int      axes[6] {128, 128, 128, 128, 0, 0};
+	uint32_t          pad = 0; // PS button bits currently pressed by the forwarded pad
+	int               axes[6] {128, 128, 128, 128, 0, 0};
+	NetPadWire::Touch touch[2] {};
 };
 
 void NetPadApply(NetPadState& shown, const NetPadState& want) {
@@ -1007,42 +1009,60 @@ void NetPadApply(NetPadState& shown, const NetPadState& want) {
 			SetAxis(HOST_INPUT_CONTROLLER_ID, kAxes[i], want.axes[i]);
 		}
 	}
+	// Touch contacts: no click (the click is its own button, bit 20 of the packet).
+	for (int f = 0; f < 2; f++) {
+		const auto& t = want.touch[f];
+		if (!(t == shown.touch[f]) && (t.down || shown.touch[f].down)) {
+			SetTouchPad(HOST_INPUT_CONTROLLER_ID, f, t.down, static_cast<float>(t.x) / 65535.0f,
+			            static_cast<float>(t.y) / 65535.0f, false);
+		}
+	}
 	shown = want;
 }
 
-NetPadState NetPadFromPacket(const uint8_t* p) {
+NetPadState NetPadFromPacket(const NetPadWire::Packet& packet) {
 	static constexpr struct {
 		int      sdl;
 		uint32_t ps;
-	} kMap[] = {{0, PAD_BUTTON_CROSS},    {1, PAD_BUTTON_CIRCLE},    {2, PAD_BUTTON_SQUARE},
-	            {3, PAD_BUTTON_TRIANGLE}, {4, PAD_BUTTON_TOUCH_PAD}, {6, PAD_BUTTON_OPTIONS},
-	            {7, PAD_BUTTON_L3},       {8, PAD_BUTTON_R3},        {9, PAD_BUTTON_L1},
-	            {10, PAD_BUTTON_R1},      {11, PAD_BUTTON_UP},       {12, PAD_BUTTON_DOWN},
-	            {13, PAD_BUTTON_LEFT},    {14, PAD_BUTTON_RIGHT}};
-	const uint32_t buttons =
-	    p[12] | (p[13] << 8) | (p[14] << 16) | (static_cast<uint32_t>(p[15]) << 24);
+	} kMap[] = {{0, PAD_BUTTON_CROSS},
+	            {1, PAD_BUTTON_CIRCLE},
+	            {2, PAD_BUTTON_SQUARE},
+	            {3, PAD_BUTTON_TRIANGLE},
+	            {4, PAD_BUTTON_TOUCH_PAD},
+	            {6, PAD_BUTTON_OPTIONS},
+	            {7, PAD_BUTTON_L3},
+	            {8, PAD_BUTTON_R3},
+	            {9, PAD_BUTTON_L1},
+	            {10, PAD_BUTTON_R1},
+	            {11, PAD_BUTTON_UP},
+	            {12, PAD_BUTTON_DOWN},
+	            {13, PAD_BUTTON_LEFT},
+	            {14, PAD_BUTTON_RIGHT},
+	            {NetPadWire::kTouchPadClick, PAD_BUTTON_TOUCH_PAD}};
 	NetPadState state;
 	for (const auto& m: kMap) {
-		if ((buttons >> m.sdl) & 1u) {
+		if ((packet.buttons >> m.sdl) & 1u) {
 			state.pad |= m.ps;
 		}
 	}
 	for (int i = 0; i < 6; i++) {
-		const int v =
-		    static_cast<int16_t>(static_cast<uint16_t>(p[16 + 2 * i] | (p[17 + 2 * i] << 8)));
+		const int v   = packet.axes[i];
 		state.axes[i] = i < 4 ? std::clamp((v + 32768) >> 8, 0, 255) : std::clamp(v >> 7, 0, 255);
+	}
+	for (int f = 0; f < 2; f++) {
+		state.touch[f] = packet.touch[f];
 	}
 	return state;
 }
 
 void NetPadRun(int listen_fd) {
-	using Clock              = std::chrono::steady_clock;
-	int               client = -1;
-	uint8_t           pending[28];
-	size_t            pending_size = 0;
-	NetPadState       shown;
-	Clock::time_point last_packet {};
-	bool              have = false;
+	using Clock               = std::chrono::steady_clock;
+	int                client = -1;
+	NetPadWire::Framer framer;
+	NetPadState        shown;
+	Clock::time_point  last_packet {};
+	bool               have         = false;
+	uint8_t            seen_version = 0;
 	while (!g_netpad_stop) {
 		pollfd fds[2] = {{listen_fd, POLLIN, 0}, {client, POLLIN, 0}};
 		if (poll(fds, client >= 0 ? 2 : 1, 50) > 0) {
@@ -1055,8 +1075,15 @@ void NetPadRun(int listen_fd) {
 					client = next;
 					int on = 1;
 					setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
-					pending_size = 0;
+					setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+					// Hello: a new sender switches to the newest version we read; an old one never
+					// reads it.
+					uint8_t hello[NetPadWire::kHelloSize];
+					NetPadWire::EncodeHello(hello);
+					(void)send(client, hello, sizeof hello, 0);
+					framer.Reset();
 					have         = false;
+					seen_version = 0;
 					NetPadApply(
 					    shown,
 					    NetPadState {}); // replaced sender: release whatever the old one held
@@ -1066,24 +1093,18 @@ void NetPadRun(int listen_fd) {
 			if (client >= 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
 				uint8_t    buf[256];
 				const auto got = recv(client, buf, sizeof buf, 0);
-				bool       ok  = got > 0;
-				for (ssize_t i = 0; ok && i < got;) {
-					const size_t take = std::min<size_t>(sizeof pending - pending_size,
-					                                     static_cast<size_t>(got - i));
-					std::memcpy(pending + pending_size, buf + i, take);
-					pending_size += take;
-					i += static_cast<ssize_t>(take);
-					if (pending_size == sizeof pending) {
-						pending_size = 0;
-						if (pending[0] != 0x4e || pending[1] != 0x50 || pending[2] != 1) {
-							ok = false;
-							break;
-						}
-						NetPadApply(shown, NetPadFromPacket(pending));
-						last_packet = Clock::now();
-						have        = true;
-					}
-				}
+				bool       ok  = got > 0 &&
+				                 framer.Feed(
+				                     buf, static_cast<size_t>(got), [&](const NetPadWire::Packet& packet) {
+					              if (packet.version != seen_version) {
+						              seen_version = packet.version;
+						              std::printf("[netpad] sender speaks v%u%s\n", packet.version,
+						                          packet.version >= 2 ? " (touch pad)" : "");
+					              }
+					              NetPadApply(shown, NetPadFromPacket(packet));
+					              last_packet = Clock::now();
+					              have        = true;
+				                     });
 				if (!ok) {
 					close(client);
 					client = -1;
@@ -2157,6 +2178,11 @@ void SetRightStick(int id, int x, int y) {
 
 void SetTouchPad(int id, int finger, bool down, float x, float y, bool click) {
 	Common::LockGuard lock(g_router_mutex);
+	// A touch is input like a button: a pad whose first input is a swipe (a game that asks for one
+	// before any button) takes player 1 over from a silent controller too.
+	if (down) {
+		ClaimPlayerOneIfSilent(id);
+	}
 	if (auto* player = PlayerForDevice(id)) {
 		player->TouchPad(id, finger, down, x, y, click);
 	}

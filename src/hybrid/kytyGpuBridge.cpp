@@ -35,6 +35,7 @@
 #include "hybrid/kytyGpuApi.h"
 #include "hybrid/mainLoopGate.h"
 #include "hybrid/padMotion.h"
+#include "hybrid/padTouch.h"
 #include "hybrid/pendingMemory.h"
 #include "hybrid/ue5HostBridge.h"
 #include "hybrid/virtualPad.h"
@@ -484,6 +485,7 @@ void Relay() {
 	    motion_env != nullptr ? ", ASTROHYBRID_PAD_MOTION set" : "", static_cast<double>(pad_rate));
 	uint32_t         output_seen = 0;
 	KytyGpuPadOutput output_applied {};
+	Hybrid::PadTouch::SlotMap touch_slots;
 	while (!g_relay_stop.load(std::memory_order_acquire)) {
 		Controller::PadData data {};
 		if (const auto t = std::chrono::steady_clock::now();
@@ -551,11 +553,15 @@ void Relay() {
 			state.l2        = data.analog_buttons_l2;
 			state.r2        = data.analog_buttons_r2;
 			state.connected = data.connected ? 1 : 0;
+			// Touch: Kyty's 1920x943 pad space -> the host library's 1920x1080 touch pad, each
+			// contact kept in the slot it touched down in (hybrid/padTouch.h).
+			Hybrid::PadTouch::Contact contacts[2];
+			touch_slots.Map(data.touch_data.touch_num, data.touch_data.touch, contacts);
 			for (int i = 0; i < 2; ++i) {
-				state.touch[i].active = i < data.touch_data.touch_num ? 1 : 0;
-				state.touch[i].x      = data.touch_data.touch[i].x;
-				state.touch[i].y      = data.touch_data.touch[i].y;
-				state.touch[i].id     = data.touch_data.touch[i].id;
+				state.touch[i].active = contacts[i].active ? 1 : 0;
+				state.touch[i].x      = contacts[i].x;
+				state.touch[i].y      = contacts[i].y;
+				state.touch[i].id     = contacts[i].id;
 			}
 			if (motion) {
 				const auto now    = std::chrono::steady_clock::now();

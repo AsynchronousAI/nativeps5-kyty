@@ -1588,6 +1588,16 @@ add_executable(pad_motion_e2e_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PadMotio
 target_link_libraries(pad_motion_e2e_tests common fmt::fmt SDL3::SDL3-static)
 target_include_directories(pad_motion_e2e_tests PRIVATE ${inc_headers})
 
+# Touch pad: Kyty pad space -> host touch pad, slot map, NPS5_PAD_NET wire v1/v2 (headers only, no SDL).
+add_executable(pad_touch_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PadTouchTests.cpp")
+target_include_directories(pad_touch_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# End to end touch: SDL virtual DualSense touch pad -> event drain -> controller.cpp -> relay slot map;
+# NPS5_PAD_NET listener with v1 and v2 senders over loopback.
+add_executable(pad_touch_e2e_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PadTouchE2ETests.cpp")
+target_link_libraries(pad_touch_e2e_tests common fmt::fmt SDL3::SDL3-static)
+target_include_directories(pad_touch_e2e_tests PRIVATE ${inc_headers})
+
 add_executable(host_input_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostInputTests.cpp")
 target_link_libraries(host_input_tests common fmt::fmt SDL3::SDL3-static)
 target_include_directories(host_input_tests PRIVATE ${inc_headers})
