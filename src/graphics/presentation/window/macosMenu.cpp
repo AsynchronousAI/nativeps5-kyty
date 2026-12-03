@@ -159,15 +159,8 @@ bool WritePlayroomRender(int index) {
 	if (path.empty()) {
 		return false;
 	}
-	const std::string text =
-	    MenuConfig::WithRenderChoice(ReadTextFile(path), kPlayroomRenderKeys[index]);
-	std::FILE* f = std::fopen(path.c_str(), "w");
-	if (f == nullptr) {
-		return false;
-	}
-	std::fputs(text.c_str(), f);
-	std::fclose(f);
-	return true;
+	return MenuConfig::WriteFileReplacing(
+	    path, MenuConfig::WithRenderChoice(ReadTextFile(path), kPlayroomRenderKeys[index]));
 }
 
 void SetChecked(void* item, bool checked) {

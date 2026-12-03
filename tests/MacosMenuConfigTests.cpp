@@ -5,9 +5,12 @@
 #include "graphics/presentation/window/macosMenuConfig.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace Libs::Graphics::MenuConfig;
 
@@ -22,6 +25,28 @@ static int g_checks = 0, g_failed = 0;
 	} while (0)
 
 static std::map<std::string, std::string> g_env;
+// A resolver over a fixed table (the folders that "exist" and their real paths).
+static std::map<std::string, std::string> g_real;
+static bool FakeResolve(const char* path, std::string& out) {
+	const auto it = g_real.find(path);
+	if (it == g_real.end()) {
+		return false;
+	}
+	out = it->second;
+	return true;
+}
+static std::string ReadAll(const std::string& path) {
+	std::string text;
+	if (std::FILE* f = std::fopen(path.c_str(), "r"); f != nullptr) {
+		char   buf[256];
+		size_t n = 0;
+		while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+			text.append(buf, n);
+		}
+		std::fclose(f);
+	}
+	return text;
+}
 static const char* Env(const char* name) {
 	const auto it = g_env.find(name);
 	return it == g_env.end() ? nullptr : it->second.c_str();
@@ -109,6 +134,54 @@ int main() {
 	g_env["PS4RECOMP_DATA_DIR"] = "";
 	g_env["NPS5_APP0_DIR"] = "/games/TITLE01";
 	CHECK(GameSettingsFile(Env).empty());
+
+	// The name the runtime uses: the real path's last folder (a symlinked app0 names the file of its target), then
+	// PS4_APP_DIR when NPS5_APP0_DIR does not resolve; written name only when neither resolves.
+	g_env.clear();
+	g_real.clear();
+	g_env["PS4RECOMP_DATA_DIR"] = "/u/data";
+	g_env["NPS5_APP0_DIR"]      = "/games/link0";
+	g_real["/games/link0"]      = "/volumes/disk/TITLE02";
+	CHECK(GameSettingsFile(Env, FakeResolve) == "/u/data/settings/TITLE02.cfg");
+	g_env["NPS5_APP0_DIR"] = "/games/missing";
+	g_env["PS4_APP_DIR"]   = "/games/link0";
+	CHECK(GameSettingsFile(Env, FakeResolve) == "/u/data/settings/TITLE02.cfg"); // like the runtime: PS4_APP_DIR next
+	g_env.erase("PS4_APP_DIR");
+	CHECK(GameSettingsFile(Env, FakeResolve) == "/u/data/settings/missing.cfg"); // nothing resolves: as written
+	g_env.erase("NPS5_APP0_DIR");
+	g_env["PS4_APP_DIR"] = "/games/link0";
+	CHECK(GameSettingsFile(Env, FakeResolve) == "/u/data/settings/TITLE02.cfg");
+	g_env.erase("PS4_APP_DIR");
+	CHECK(GameSettingsFile(Env, FakeResolve).empty());
+
+	// The default resolver over real folders: a symlink to a folder names the target's file.
+	char tmpl[] = "/tmp/menucfgXXXXXX";
+	const char* tmp = mkdtemp(tmpl);
+	CHECK(tmp != nullptr);
+	if (tmp != nullptr) {
+		const std::string real_dir = std::string(tmp) + "/TITLE03";
+		const std::string link     = std::string(tmp) + "/app0";
+		CHECK(mkdir(real_dir.c_str(), 0700) == 0);
+		CHECK(symlink(real_dir.c_str(), link.c_str()) == 0);
+		g_env["NPS5_APP0_DIR"] = link;
+		const std::string file = GameSettingsFile(Env);
+		CHECK(file == "/u/data/settings/TITLE03.cfg");
+
+		// WriteFileReplacing: whole new text, no temporary file left; a folder that cannot take the file keeps the old
+		// file untouched.
+		const std::string cfg = std::string(tmp) + "/TITLE03.cfg";
+		CHECK(WriteFileReplacing(cfg, "lang=1\npatch.render_scale=p720\n"));
+		CHECK(ReadAll(cfg) == "lang=1\npatch.render_scale=p720\n");
+		CHECK(WriteFileReplacing(cfg, WithRenderChoice(ReadAll(cfg), "p1440")));
+		CHECK(ReadAll(cfg) == "lang=1\npatch.render_scale=p1440\n");
+		CHECK(access((cfg + ".tmp").c_str(), F_OK) != 0);
+		CHECK(!WriteFileReplacing(std::string(tmp) + "/no_such_folder/x.cfg", "a=1\n"));
+		CHECK(!WriteFileReplacing("", "a=1\n"));
+		std::remove(cfg.c_str());
+		std::remove(link.c_str());
+		rmdir(real_dir.c_str());
+		rmdir(tmp);
+	}
 
 	static const char* const kKeys[] = {"native", "p1440", "p1080", "p720"};
 	CHECK(ParseRenderChoice("", kKeys, 4) == 0);

@@ -8,6 +8,7 @@
 //  an nps5
 //    run, so a click in one session never changes a later test run;
 //  - an environment variable (KYTY_METALFX, KYTY_METALFX_FG) always wins over the saved choice.
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -98,15 +99,42 @@ struct Saved {
 // has the patch (macosMenu.cpp).
 constexpr const char* kRenderScaleKey = "patch.render_scale=";
 
-// The settings file of the running title, or "" when either variable is missing or the folder name
-// is empty.
-[[nodiscard]] inline std::string GameSettingsFile(GetEnvFn get) {
+// The real path of an existing folder (realpath), false when it does not resolve.
+using ResolveFn = bool (*)(const char* path, std::string& out);
+inline bool RealPath(const char* path, std::string& out) {
+	char buf[PATH_MAX];
+	if (path == nullptr || ::realpath(path, buf) == nullptr) {
+		return false;
+	}
+	out = buf;
+	return true;
+}
+
+// The settings file of the running title, or "" when the data folder or the app0 folder is missing
+// or the folder name is empty. The name follows the runtime (ps4_settings.m settings_path over
+// ps4_vfs.c discover_app_root): the last folder of the real path of NPS5_APP0_DIR, else of
+// PS4_APP_DIR, whichever exists first (a symlinked or relative app0 folder names the file of the
+// folder it points at); when neither resolves, the last folder of NPS5_APP0_DIR as written.
+[[nodiscard]] inline std::string GameSettingsFile(GetEnvFn get, ResolveFn resolve = RealPath) {
 	const char* data_dir = get("PS4RECOMP_DATA_DIR");
-	const char* app0     = get("NPS5_APP0_DIR");
-	if (data_dir == nullptr || data_dir[0] == '\0' || app0 == nullptr || app0[0] == '\0') {
+	if (data_dir == nullptr || data_dir[0] == '\0') {
 		return {};
 	}
-	std::string root(app0);
+	std::string root;
+	for (const char* name: {"NPS5_APP0_DIR", "PS4_APP_DIR"}) {
+		const char* dir = get(name);
+		if (dir != nullptr && dir[0] != '\0' && resolve(dir, root)) {
+			break;
+		}
+		root.clear();
+	}
+	if (root.empty()) {
+		const char* app0 = get("NPS5_APP0_DIR");
+		if (app0 == nullptr || app0[0] == '\0') {
+			return {};
+		}
+		root = app0;
+	}
 	while (root.size() > 1 && root.back() == '/') {
 		root.pop_back();
 	}
@@ -116,6 +144,27 @@ constexpr const char* kRenderScaleKey = "patch.render_scale=";
 		return {};
 	}
 	return std::string(data_dir) + "/settings/" + base + ".cfg";
+}
+
+// Replaces the file at path with text: written to <path>.tmp, then renamed over it, so a crash or
+// a full disk never leaves the title's settings file cut short. False (and the old file kept) on
+// any error.
+[[nodiscard]] inline bool WriteFileReplacing(const std::string& path, const std::string& text) {
+	if (path.empty()) {
+		return false;
+	}
+	const std::string tmp = path + ".tmp";
+	std::FILE*        f   = std::fopen(tmp.c_str(), "w");
+	if (f == nullptr) {
+		return false;
+	}
+	const bool written = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+	const bool closed  = std::fclose(f) == 0;
+	if (!written || !closed || std::rename(tmp.c_str(), path.c_str()) != 0) {
+		std::remove(tmp.c_str());
+		return false;
+	}
+	return true;
 }
 
 // Index into keys[0..count) of the file's last patch.render_scale line (a value that starts with
