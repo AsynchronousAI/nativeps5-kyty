@@ -140,8 +140,8 @@ struct ImageExtent {
 		if (!im.present || im.width < 960 || im.width >= target_w || im.height >= target_h) {
 			continue;
 		}
-		const int64_t skew = static_cast<int64_t>(im.width) * target_h -
-		                     static_cast<int64_t>(im.height) * target_w;
+		const int64_t skew =
+		    static_cast<int64_t>(im.width) * target_h - static_cast<int64_t>(im.height) * target_w;
 		const int64_t tolerance = static_cast<int64_t>(target_w) + target_h;
 		if (skew > tolerance || skew < -tolerance || im.width <= best_w) {
 			continue;

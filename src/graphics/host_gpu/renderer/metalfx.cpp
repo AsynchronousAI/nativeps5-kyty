@@ -2251,14 +2251,14 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 		const size_t                count = std::min(pixel.images.size(), extents.size());
 		for (size_t i = 0; i < count; i++) {
 			const auto&  binding = pixel.images[i];
-			const Image* image   = binding.image_id ? icache.TryGetImage(binding.image_id) : nullptr;
+			const Image* image = binding.image_id ? icache.TryGetImage(binding.image_id) : nullptr;
 			if (image != nullptr && image->backing.image != nullptr && image->info.samples == 1 &&
 			    !image->info.IsDepth() && binding.image_view && binding.mip_views.empty()) {
 				extents[i] = {image->info.extent.width, image->info.extent.height, true};
 			}
 		}
 		const uint32_t out_w = target->info.extent.width, out_h = target->info.extent.height;
-		const int      pick  = PickInputImage(extents.data(), count, out_w, out_h, s.input_index);
+		const int      pick = PickInputImage(extents.data(), count, out_w, out_h, s.input_index);
 		if (pick < 0 || extents[static_cast<size_t>(pick)].width > s.max_in_w) {
 			s.input_skips++;
 			return Fail(s, Fallback::NoUpscale);
@@ -2296,27 +2296,29 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 			create.tiling        = vk::ImageTiling::eOptimal;
 			create.initialLayout = vk::ImageLayout::eUndefined;
 			create.usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
-			               vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc;
+			               vk::ImageUsageFlagBits::eTransferDst |
+			               vk::ImageUsageFlagBits::eTransferSrc;
 			create.sharingMode = vk::SharingMode::eExclusive;
 			create.samples     = vk::SampleCountFlagBits::e1;
 			if (!graphics.CreateImage(create, entry->image)) {
 				return Fail(s, Fallback::Refused);
 			}
 			vk::ImageViewCreateInfo view_info {};
-			view_info.image            = entry->image.image;
-			view_info.viewType         = vk::ImageViewType::e2D;
-			view_info.format           = format;
-			view_info.subresourceRange = vk::ImageSubresourceRange {
-			    vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+			view_info.image    = entry->image.image;
+			view_info.viewType = vk::ImageViewType::e2D;
+			view_info.format   = format;
+			view_info.subresourceRange =
+			    vk::ImageSubresourceRange {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
 			if (graphics.device.createImageView(&view_info, nullptr, &entry->view) !=
 			    vk::Result::eSuccess) {
 				graphics.DeleteImage(entry->image);
 				return Fail(s, Fallback::Refused);
 			}
-			std::printf("MetalFX input: shader %016llx scales image %d %ux%u:%s to %ux%u before the "
-			            "draw\n",
-			            static_cast<unsigned long long>(hash), pick, in_w, in_h,
-			            vk::to_string(format).c_str(), out_w, out_h);
+			std::printf(
+			    "MetalFX input: shader %016llx scales image %d %ux%u:%s to %ux%u before the "
+			    "draw\n",
+			    static_cast<unsigned long long>(hash), pick, in_w, in_h,
+			    vk::to_string(format).c_str(), out_w, out_h);
 			std::fflush(stdout);
 			copy = entry.get();
 			s.input_images.push_back(std::move(entry));
@@ -2324,20 +2326,19 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 		// Outside rendering (BeginRendering of the draw follows), the recorder drained.
 		buffer.EndRendering();
 		const auto cmd = buffer.Handle();
-		scene.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead,
-		              {}, cmd);
-		TransitVulkanImage(cmd, copy->image, vk::ImageLayout::eGeneral,
-		                   vk::PipelineStageFlagBits2::eAllCommands,
-		                   vk::AccessFlagBits2::eShaderStorageRead |
-		                       vk::AccessFlagBits2::eShaderStorageWrite);
+		scene.Transit(vk::ImageLayout::eShaderReadOnlyOptimal,
+		              vk::AccessFlagBits2::eShaderSampledRead, {}, cmd);
+		TransitVulkanImage(
+		    cmd, copy->image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
+		    vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite);
 		KkMetalFxInfo info {};
-		info.size   = KK_INFO_V1_SIZE;
-		info.mode   = 2;
-		info.color  = static_cast<VkImage>(scene.backing.image);
-		info.output = static_cast<VkImage>(copy->image.image);
-		info.in_w   = in_w;
-		info.in_h   = in_h;
-		info.reset  = input_changed ? 1 : 0;
+		info.size        = KK_INFO_V1_SIZE;
+		info.mode        = 2;
+		info.color       = static_cast<VkImage>(scene.backing.image);
+		info.output      = static_cast<VkImage>(copy->image.image);
+		info.in_w        = in_w;
+		info.in_h        = in_h;
+		info.reset       = input_changed ? 1 : 0;
 		const int result = s.command(static_cast<VkCommandBuffer>(cmd), &info);
 		buffer.ForgetBoundState();
 		if (result != 1) {
