@@ -142,7 +142,9 @@ struct DepthPair {
 //     depth), history. No projection jitter. Its history target is read by other passes, so the
 //     game's pass draws and MetalFX then overwrites target 0 ("after").
 // KYTY_METALFX_PASS=<hash>[:1019|:1007] names another pass (the title profile's value).
-enum class Layout : uint8_t { V1019, V1007, Blit, Ue };
+// Playroom: the TaaLite resolve of Astro's Playroom (PPSA01325). Words 0-1 the output size, 2-3 that size minus 1,
+// 4 the camera-cut flag, 5 the frame counter, 7 the motion-valid flag. Its input is the output size (no scaling).
+enum class Layout : uint8_t { V1019, V1007, Blit, Ue, Playroom };
 struct PassProfile {
 	uint64_t hash;
 	Layout   layout;
@@ -295,7 +297,8 @@ State& Get() {
 			} else {
 				char* end   = nullptr;
 				s.pass_hash = std::strtoull(value, &end, 16);
-				s.pass_layout = (end != nullptr && std::strcmp(end, ":1019") == 0) ? Layout::V1019 : Layout::V1007;
+				s.pass_layout = (end != nullptr && std::strcmp(end, ":1019") == 0) ? Layout::V1019
+				                : (end != nullptr && std::strcmp(end, ":playroom") == 0) ? Layout::Playroom : Layout::V1007;
 				if (end != nullptr && std::strncmp(end, ":blit", 5) == 0) {
 					s.pass_layout = Layout::Blit;
 					s.blit_index  = end[5] == ':' ? std::atoi(end + 6) : -1;
@@ -2169,6 +2172,43 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 		return false;
 	}
 	s.pass_draws++;
+	// nps5 diagnostic (KYTY_METALFX_DUMP=n): the first n draws of the matched pass, with its constant words and the
+	// images and target it binds, so a layout for the pass can be written from the real values. Off by default.
+	if (const char* dump_env = std::getenv("KYTY_METALFX_DUMP"); dump_env != nullptr && s.pass_draws <= static_cast<uint64_t>(std::atoi(dump_env))) {
+		auto& dcache = m_context.GetTextureCache();
+		std::printf("MetalFX dump: draw %llu shader %016llx color_count %u buffers %zu images %zu\n",
+		            static_cast<unsigned long long>(s.pass_draws), static_cast<unsigned long long>(hash), color_count,
+		            pixel.buffer_sources.size(), pixel.images.size());
+		for (size_t b = 0; b < pixel.buffer_sources.size() && b < 4; b++) {
+			const auto& src = pixel.buffer_sources[b];
+			std::printf("  buffer %zu: address 0x%llx size %u\n", b, static_cast<unsigned long long>(src.address), src.size);
+			if (src.address != 0 && b == 0) {
+				const auto*    words = Guest::Ptr<const uint32_t>(src.address);
+				const uint32_t n     = src.size / 4 < 64 ? src.size / 4 : 64;
+				for (uint32_t i = 0; i + 3 < n; i += 4) {
+					float f[4];
+					std::memcpy(f, &words[i], sizeof(f));
+					std::printf("    [%2u] %08x %08x %08x %08x  (f32 %g %g %g %g)\n", i, words[i], words[i + 1], words[i + 2],
+					            words[i + 3], f[0], f[1], f[2], f[3]);
+				}
+			}
+		}
+		for (size_t i = 0; i < pixel.images.size(); i++) {
+			const Image* im = pixel.images[i].image_id ? dcache.TryGetImage(pixel.images[i].image_id) : nullptr;
+			if (im == nullptr) {
+				std::printf("  image %zu: not resident\n", i);
+				continue;
+			}
+			std::printf("  image %zu: %ux%u %s depth=%d\n", i, im->info.extent.width, im->info.extent.height,
+			            vk::to_string(im->backing.format).c_str(), im->info.IsDepth() ? 1 : 0);
+		}
+		const Image* out_im = output ? dcache.TryGetImage(output) : nullptr;
+		if (out_im != nullptr) {
+			std::printf("  output: %ux%u %s\n", out_im->info.extent.width, out_im->info.extent.height,
+			            vk::to_string(out_im->backing.format).c_str());
+		}
+		std::fflush(stdout);
+	}
 	if (layout == Layout::Blit) {
 		if (live_mode == Mode::Off) {
 			s.pass_draws--;
@@ -2266,7 +2306,7 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 		blit_cache.CommitGpuWrite(blit_cache.GetImage(p.output));
 		return true;
 	}
-	const bool v1007 = layout == Layout::V1007;
+	const bool v1007 = layout == Layout::V1007 || layout == Layout::Playroom;
 	// The configuration of this frame: g the game's picture, s spatial, t temporal, a-d temporal
 	// with the viewport jitter and MetalFX jitter signs ++, --, +-, -+ (KYTY_METALFX_CYCLE).
 	bool changed = false;
@@ -2315,7 +2355,23 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 	p.color       = pixel.images[1].image_id;
 	p.after       = v1007 || p.upscale_off;
 	bool mv_valid = false;
-	if (v1007) {
+	if (layout == Layout::Playroom) {
+		// The input is the colour image itself (the scene renders at its own size, 2560x1440 with the 1440p render
+		// scale); the output is the constants' size.
+		p.out_w = cb[0];
+		p.out_h = cb[1];
+		const Image* colour_im = pixel.images.size() > 1 && pixel.images[1].image_id
+		                             ? m_context.GetTextureCache().TryGetImage(pixel.images[1].image_id)
+		                             : nullptr;
+		if (colour_im == nullptr) {
+			return Fail(s, Fallback::Bindings);
+		}
+		p.in_w = colour_im->info.extent.width;
+		p.in_h = colour_im->info.extent.height;
+		p.cut   = cb[4] != 0 || changed;
+		p.frame = cb[5];
+		mv_valid = cb[7] != 0;
+	} else if (v1007) {
 		p.out_w = cb[0];
 		p.out_h = cb[1];
 		p.in_w  = cb[2];
@@ -2364,7 +2420,14 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 	}
 	// Only a real upscale from a scene size (not the 1:1 and near-4K passes of the loading screens'
 	// dynamic-resolution levels, each of which would cost a scaler of its own).
-	if (p.in_w >= p.out_w || p.in_h >= p.out_h || p.in_w > s.max_in_w) {
+	// KYTY_METALFX_AA=1 (opt-in, Playroom layout only): the resolve at its own size, MetalFX as anti-aliasing and
+	// temporal filter without scaling. Needs KYTY_METALFX_MAX_IN_W >= the render width.
+	static const bool aa_1to1 = [] {
+		const char* v = std::getenv("KYTY_METALFX_AA");
+		return v != nullptr && std::strcmp(v, "1") == 0;
+	}();
+	const bool same_size_ok = aa_1to1 && layout == Layout::Playroom;
+	if (!same_size_ok && (p.in_w >= p.out_w || p.in_h >= p.out_h || p.in_w > s.max_in_w)) {
 		return Fail(s, Fallback::NoUpscale);
 	}
 	if ((p.temporal || fg_on) && !mv_valid) {
